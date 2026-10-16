@@ -13,8 +13,8 @@ android {
         applicationId = "com.awei.spoofer"
         minSdk = 21
         targetSdk = 35
-        versionCode = 79
-        versionName = "1.1.34"
+        versionCode = 84
+        versionName = "1.1.39"
     }
 
     val ksPropsFile = rootProject.file("keystore.properties")

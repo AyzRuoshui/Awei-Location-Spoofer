@@ -65,11 +65,11 @@ object CoordUtil {
     fun gcjToBd09(lat: Double, lng: Double): Pair<Double, Double> {
         if (outOfChina(lat, lng)) return Pair(lat, lng)
         val xPi = Math.PI * 3000.0 / 180.0
-        val x = lng - 0.0065
-        val y = lat - 0.006
-        val z = sqrt(x * x + y * y) - 0.00002 * sin(y * xPi)
-        val theta = atan2(y, x) - 0.000003 * cos(x * xPi)
-        return Pair(z * sin(theta), z * cos(theta))
+        val z = sqrt(lng * lng + lat * lat) + 0.00002 * sin(lat * xPi)
+        val theta = atan2(lat, lng) + 0.000003 * cos(lng * xPi)
+        val bdLng = z * cos(theta) + 0.0065
+        val bdLat = z * sin(theta) + 0.006
+        return Pair(bdLat, bdLng)
     }
 
     private fun transformLat(x: Double, y: Double): Double {

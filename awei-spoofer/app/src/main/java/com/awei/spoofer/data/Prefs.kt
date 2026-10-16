@@ -125,6 +125,16 @@ object Prefs {
 
     fun clearRunStartAt(context: Context) = sp(context).edit().remove("run_start_at").apply()
 
+    // ---- 调速距离补偿持久化（服务重启续跑时保持里程无缝连接，不跳跃）----
+    fun setDistOffsetM(context: Context, offset: Double) =
+        sp(context).edit().putString("dist_offset_m", offset.toString()).apply()
+
+    fun getDistOffsetM(context: Context): Double =
+        sp(context).getString("dist_offset_m", null)?.toDoubleOrNull() ?: 0.0
+
+    fun clearDistOffsetM(context: Context) =
+        sp(context).edit().remove("dist_offset_m").apply()
+
     fun updateCurrent(lat: Double, lng: Double, speedKmh: Float) {
         currentLat = lat
         currentLng = lng

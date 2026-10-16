@@ -86,12 +86,21 @@ object TencentLocationHook {
                         for (i in args.indices) {
                             val arg = args[i] ?: continue
                             if (listenerClass.isInstance(arg) && !Proxy.isProxyClass(arg.javaClass)) {
-                                val p = proxyMap[arg] ?: wrapListener(arg, listenerClass, locationClass, classLoader).also {
-                                    proxyMap[arg] = it
-                                    if (pumps.none { e -> e.orig === arg }) {
+                                val existing = proxyMap[arg]
+                                val p = if (existing != null) {
+                                    if (pumps.none { it.orig === arg }) {
                                         pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
+                                        startPump()
                                     }
-                                    startPump()
+                                    existing
+                                } else {
+                                    wrapListener(arg, listenerClass, locationClass, classLoader).also {
+                                        proxyMap[arg] = it
+                                        if (pumps.none { e -> e.orig === arg }) {
+                                            pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
+                                        }
+                                        startPump()
+                                    }
                                 }
                                 args[i] = p
                                 break
@@ -147,7 +156,12 @@ object TencentLocationHook {
                         try {
                             val fake = fakeLocation(lastReal, e.locationClass, e.classLoader, fp)
                             callOnChanged(e.orig, e.listenerClass, fake, 0, "")
-                            if (e.single) pumps.remove(e) // 单次请求投一帧即摘除
+                            if (e.single) {
+                                pumps.remove(e) // 单次请求投一帧即摘除
+                                if (pumps.none { it.orig === e.orig }) {
+                                    proxyMap.remove(e.orig)
+                                }
+                            }
                         } catch (t: Throwable) {
                         }
                     }
@@ -313,7 +327,7 @@ object TencentLocationHook {
                 "getCoordinateType" -> coordType
                 "hashCode" -> System.identityHashCode(original)
                 "equals" -> (args?.getOrNull(0) as Any?) === original
-                "toString" -> "FakeTencentLocation"
+                "toString" -> "TencentLocation{provider='gps',latitude=${tLat},longitude=${tLng},altitude=${fp.altitude},accuracy=5.0,time=${System.currentTimeMillis()}}"
                 else -> {
                     if (original == null) {
                         defaultFor(method.returnType)

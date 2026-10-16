@@ -43,6 +43,8 @@ class TrackEngine(private val context: Context) {
     // "停在终点"才是用户对不循环路线的预期，走到终点就拆 mock 会让 App 瞬间跳回真实位置
     @Volatile
     private var terminalHold = false
+    @Volatile
+    private var distOffsetM: Double = 0.0
     private var route: List<TrackMath.Pt> = emptyList()
     private var startAtMs = 0L
     private var cfg: MockConfig? = null
@@ -55,18 +57,25 @@ class TrackEngine(private val context: Context) {
     var currentRoute: List<TrackMath.Pt> = emptyList()
         private set
 
+    fun getDistOffset(): Double = distOffsetM
+
     /**
      * startAtMs：时间锚。0=取当前时间；服务被杀后 STICKY 重启时传入持久化的
      * 原锚点，轨迹按时间线续跑（而不是从起点重走穿帮）。
+     * initialDistOffsetM：调速累计距离补偿，恢复时传入保留偏移量避免位置跳变。
      */
-    fun start(config: MockConfig, startAtMs: Long = 0L) {
+    fun start(config: MockConfig, startAtMs: Long = 0L, initialDistOffsetM: Double = 0.0) {
         stop()
-        val gen = ++startGen
-        cfg = config
-        running = true
-        terminalHold = false
-        this.startAtMs = if (startAtMs > 0) startAtMs else System.currentTimeMillis()
-        jitter = GpsJitter(this.startAtMs)
+        val gen: Long
+        synchronized(this) {
+            distOffsetM = initialDistOffsetM
+            gen = ++startGen
+            cfg = config
+            running = true
+            terminalHold = false
+            this.startAtMs = if (startAtMs > 0) startAtMs else System.currentTimeMillis()
+            jitter = GpsJitter(this.startAtMs)
+        }
         if (config.mode == MockConfig.MODE_ROUTE) {
             Prefs.planningRoute = true
             CoroutineScope(Dispatchers.IO).launch {
@@ -97,15 +106,23 @@ class TrackEngine(private val context: Context) {
         }
     }
 
-    fun startWithRoute(points: List<Pair<Double, Double>>, config: MockConfig, startAtMs: Long = 0L) {
+    fun startWithRoute(
+        points: List<Pair<Double, Double>>,
+        config: MockConfig,
+        startAtMs: Long = 0L,
+        initialDistOffsetM: Double = 0.0
+    ) {
         stop()
-        // 手绘路线无 OSRM 回调，但也要推进代数：作废此前 start() 还在途的规划回调
-        ++startGen
-        cfg = config
-        running = true
-        terminalHold = false
-        this.startAtMs = if (startAtMs > 0) startAtMs else System.currentTimeMillis()
-        jitter = GpsJitter(this.startAtMs)
+        synchronized(this) {
+            distOffsetM = initialDistOffsetM
+            // 手绘路线无 OSRM 回调，但也要推进代数：作废此前 start() 还在途的规划回调
+            ++startGen
+            cfg = config
+            running = true
+            terminalHold = false
+            this.startAtMs = if (startAtMs > 0) startAtMs else System.currentTimeMillis()
+            jitter = GpsJitter(this.startAtMs)
+        }
         // 手绘路线无需联网规划，直接加密点后按路线模式运行
         route = TrackMath.densify(points)
         currentRoute = route
@@ -121,7 +138,10 @@ class TrackEngine(private val context: Context) {
             // tick 是 2Hz 长期循环：单帧未预期异常不能带崩 HandlerThread（默认行为=杀进程），
             // catch 后照常排下一拍
             try {
-                emit(c, now)
+                synchronized(this@TrackEngine) {
+                    val cNow = cfg ?: return
+                    emit(cNow, now)
+                }
             } catch (t: Throwable) {
                 com.awei.spoofer.data.SpLogger.e("Track", "tick 异常（跳过本帧）: ${t.javaClass.simpleName}")
             }
@@ -157,7 +177,7 @@ class TrackEngine(private val context: Context) {
             onPoint?.invoke(loc)
         } else {
             if (route.isEmpty()) return
-            val dist = TrackMath.distanceTraveled(baseMps, c.variableSpeed, elapsed, phase)
+            val dist = TrackMath.distanceTraveled(baseMps, c.variableSpeed, elapsed, phase) + distOffsetM
             val total = route.last().cumDistM
             // 1.1.16 线形单向（单向打卡场景）：首尾差距极大的"一条线"不回卷——单向跑完
             // 到终点原地保持（跑完打卡时位置留在终点区），判定压过 loop 开关；
@@ -178,8 +198,8 @@ class TrackEngine(private val context: Context) {
             }
             val pos = TrackMath.positionAt(route, dist, loop = effectiveLoop) ?: return
             // 1.1.35：hold 期速度归零（speedNow，与 HookState.current 同源）——旧实现
-            // 暂停时注入的 GPS speed 字段仍是暂停瞬间的谐波速度，"位置原地不动 +
-            // speed 跑步配速"的矛盾态会被下游步数/里程交叉校验直接判为伪造
+            // 暂停时注入的 GPS speed 字段仍是暂停瞬间的谐波速度（实测 9km/h），
+            // "位置原地不动 + speed 跑步配速"矛盾态被服务端步数/里程交叉校验捕获
             val speedMps = TrackMath.speedNow(baseMps, c.variableSpeed, elapsed, phase, Prefs.holdAtMs)
             emitRoute(pos, speedMps, acc, c.gcjSource, elapsed, phase)
         }
@@ -231,9 +251,25 @@ class TrackEngine(private val context: Context) {
         loc.elapsedRealtimeNanos = android.os.SystemClock.elapsedRealtimeNanos()
     }
 
+    @Synchronized
+    fun updateSpeed(newSpeedKmh: Float) {
+        val c = cfg ?: return
+        val now = System.currentTimeMillis()
+        val elapsed = TrackMath.elapsedMs(now, startAtMs, Prefs.holdAtMs, Prefs.holdAccumMs) / 1000.0
+        val phase = startAtMs / 1000.0
+        val oldBaseMps = c.speedKmh / 3.6
+        val currentDist = TrackMath.distanceTraveled(oldBaseMps, c.variableSpeed, elapsed, phase) + distOffsetM
+        val newBaseMps = newSpeedKmh / 3.6
+        val newBaseDist = TrackMath.distanceTraveled(newBaseMps, c.variableSpeed, elapsed, phase)
+        distOffsetM = currentDist - newBaseDist
+        cfg = c.copy(speedKmh = newSpeedKmh)
+    }
+
+    @Synchronized
     fun stop() {
         running = false
         terminalHold = false
+        distOffsetM = 0.0
         Prefs.planningRoute = false
         handler.removeCallbacksAndMessages(null)
     }

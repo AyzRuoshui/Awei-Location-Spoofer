@@ -17,7 +17,8 @@ object HookConfigStore {
              routeRaw: List<Pair<Double, Double>>, speedKmh: Float,
              variable: Boolean, loop: Boolean, startAt: Long = System.currentTimeMillis(),
              gcj: Boolean = false,
-             holdAtMs: Long = Prefs.holdAtMs, holdAccumMs: Long = Prefs.holdAccumMs) {
+             holdAtMs: Long = Prefs.holdAtMs, holdAccumMs: Long = Prefs.holdAccumMs,
+             distOffsetM: Double = 0.0) {
         val obj = JSONObject()
         obj.put("enabled", enabled)
         obj.put("mode", mode)
@@ -36,6 +37,7 @@ object HookConfigStore {
         // 1.1.14 移动开关状态（待命/起跑/暂停）：Hook 端据此冻结/推进 elapsed
         obj.put("holdAt", holdAtMs)
         obj.put("holdAccum", holdAccumMs)
+        obj.put("distOffsetM", distOffsetM)
         sp(context).edit().putString("json", obj.toString()).apply()
         // 1.1.14 配置即时推送：Hook 进程的 ContentObserver 秒级响应（15s 轮询降为
         // 兜底）——待命/起跑/暂停切换等轮询会有最长 15s 的"一个在走一个站着"窗口
@@ -133,6 +135,7 @@ object HookConfigStore {
         // 1.1.14 移动开关：holdAtMs>0=暂停/待命中（elapsed 冻结在 holdAtMs-startAt-accum）
         val holdAtMs: Long,
         val holdAccumMs: Long,
+        val distOffsetM: Double = 0.0,
     )
 
     fun parse(json: String?): HookCfg? {
@@ -160,6 +163,7 @@ object HookConfigStore {
                 gcj = o.optBoolean("gcj", false),
                 holdAtMs = o.optLong("holdAt", 0L),
                 holdAccumMs = o.optLong("holdAccum", 0L),
+                distOffsetM = o.optDouble("distOffsetM", 0.0),
             )
         } catch (e: Exception) {
             null

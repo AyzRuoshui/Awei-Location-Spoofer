@@ -93,7 +93,10 @@ class CamSession(
 
     fun requestKeyframe() {
         try {
-            encoder?.setParameters(Bundle().apply { putBoolean(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, true) })
+            encoder?.setParameters(Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                putBoolean(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, true)
+            })
         } catch (t: Throwable) {
         }
     }
@@ -336,13 +339,14 @@ class CamSession(
         }
         // UV 宏像素：目标宏(mx'=halfH-1-my, my'=mx)，行距 h 字节，NV21 对(V,U)→NV12 对(U,V)
         val uvSrc = w * h
+        val uvDst = w * h
         val halfH = h / 2
         val halfW = w / 2
         for (my in 0 until halfH) {
             val srcRow = my * halfW
             for (mx in 0 until halfW) {
                 val si = uvSrc + (srcRow + mx) * 2
-                val di = mx * h + (halfH - 1 - my) * 2
+                val di = uvDst + mx * h + (halfH - 1 - my) * 2
                 dst[di] = src[si + 1]      // U
                 dst[di + 1] = src[si]      // V
             }

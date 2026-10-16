@@ -23,21 +23,40 @@ object RootShell {
             val reader = BufferedReader(InputStreamReader(process.inputStream))
             val errorReader = BufferedReader(InputStreamReader(process.errorStream))
 
-            os.writeBytes("$command\n")
-            os.writeBytes("exit\n")
+            val exportCmd = "export PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin:\$PATH\n"
+            os.write(exportCmd.toByteArray(Charsets.UTF_8))
+            os.write(command.toByteArray(Charsets.UTF_8))
+            os.write("\nexit\n".toByteArray(Charsets.UTF_8))
             os.flush()
 
             val output = StringBuilder()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                output.append(line).append("\n")
+            val t1 = kotlin.concurrent.thread {
+                try {
+                    reader.forEachLine { synchronized(output) { output.append(it).append("\n") } }
+                } catch (_: Throwable) {}
             }
-            while (errorReader.readLine().also { line = it } != null) {
-                output.append(line).append("\n")
+            val t2 = kotlin.concurrent.thread {
+                try {
+                    errorReader.forEachLine { /* 消耗 stderr 防止管道阻塞，不混入 stdout */ }
+                } catch (_: Throwable) {}
             }
 
-            val exitCode = process.waitFor()
-            Pair(exitCode, output.toString().trim())
+            val finished = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                process.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)
+            } else {
+                process.waitFor()
+                true
+            }
+            if (!finished) {
+                try { process.destroy() } catch (_: Throwable) {}
+            }
+            t1.join(1000)
+            t2.join(1000)
+
+            val exitCode = if (finished) process.exitValue() else -1
+            val out = output.toString().trim()
+            com.awei.spoofer.data.SpLogger.i("Shell", "su(exit=$exitCode) ${command.take(160)}")
+            Pair(exitCode, out)
         } catch (e: Exception) {
             Pair(-1, e.message ?: "执行失败")
         }

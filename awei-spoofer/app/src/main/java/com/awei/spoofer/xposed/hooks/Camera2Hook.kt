@@ -245,10 +245,37 @@ object Camera2Hook {
     private fun replaceSessionConfig(config: android.hardware.camera2.params.SessionConfiguration) {
         try {
             val outputs = config.outputConfigurations
+            var changed = false
+            val newList = ArrayList<android.hardware.camera2.params.OutputConfiguration>(outputs.size)
             for (idx in outputs.indices) {
-                val replaced = replaceOutputConfig(outputs[idx])
-                if (replaced !== outputs[idx]) {
-                    outputs[idx] = replaced
+                val orig = outputs[idx]
+                val replaced = replaceOutputConfig(orig)
+                if (replaced !== orig) {
+                    changed = true
+                }
+                newList.add(replaced)
+            }
+            if (changed) {
+                var setSuccess = false
+                try {
+                    val field = config.javaClass.getDeclaredField("mOutputConfigurations")
+                    field.isAccessible = true
+                    field.set(config, newList)
+                    setSuccess = true
+                } catch (t: Throwable) {
+                }
+                if (!setSuccess) {
+                    try {
+                        val list = outputs as? java.util.List<android.hardware.camera2.params.OutputConfiguration>
+                        if (list != null) {
+                            for (idx in outputs.indices) {
+                                if (newList[idx] !== outputs[idx]) {
+                                    list[idx] = newList[idx]
+                                }
+                            }
+                        }
+                    } catch (t2: Throwable) {
+                    }
                 }
             }
         } catch (t: Throwable) {

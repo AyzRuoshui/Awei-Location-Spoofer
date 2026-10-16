@@ -94,7 +94,7 @@ object HookState {
             if (route.isEmpty()) return null
             if (elapsedMs == cacheElapsed && cachePos != null) return cachePos
             val baseMps = c.speedKmh / 3.6
-            val dist = TrackMath.distanceTraveled(baseMps, c.variable, tSec, phase)
+            val dist = TrackMath.distanceTraveled(baseMps, c.variable, tSec, phase) + c.distOffsetM
             val pos: FakePos
             val total = route.last().cumDistM
             // 1.1.16 线形单向（单向打卡场景）：首尾差距极大的"一条线"不回卷，到终点
@@ -118,7 +118,7 @@ object HookState {
                 pos = toWgs(
                     c, p.first + dLat, p.second + dLng, p.third,
                     // 1.1.35：hold 期速度归零（speedNow）——此前 speedAt(冻结 elapsed) 在
-                    // 暂停时仍返回跑步配速，GPS 不动 + speed=9km/h 的矛盾直接进黑榜
+                    // 暂停时若仍返回运动速度，位置不动 + speed>0 的矛盾会导致运动学逻辑破损
                     jitter.jitterSpeed(TrackMath.speedNow(baseMps, c.variable, tSec, phase, c.holdAtMs)),
                     altitude
                 )
@@ -161,8 +161,8 @@ object HookState {
 
     /**
      * 暂停/待命中（holdAtMs>0）（1.1.35）：SensorHook 等状态型合成器据此停发运动
-     * 波形、冻结步数——hold 期位置冻结但加速度计仍踏步、步数照涨，与冻结的 GPS
-     * 位移构成矛盾叙事。纯读取 cfg 快照，任意线程安全。
+     * 波形、冻结步数——hold 期位置冻结但加速度计 165SPM 踏步、步数照涨，
+     * 会导致传感器与位置位移产生逻辑矛盾。纯读取 cfg 快照，任意线程安全。
      */
     fun isHolding(): Boolean = cfg?.holdAtMs?.let { it > 0L } ?: false
 

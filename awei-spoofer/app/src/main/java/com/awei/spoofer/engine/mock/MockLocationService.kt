@@ -36,6 +36,30 @@ class MockLocationService : Service() {
     private var lastStartElapsed = 0L
     // 通知节流（1.1.16）：2Hz 全量 notify 无谓耗电/刷 binder，1s 足够
     private var lastNotifAt = 0L
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "awei:mock_loc_wakelock")?.apply {
+                setReferenceCounted(false)
+                acquire(24 * 60 * 60 * 1000L)
+            }
+        } catch (t: Throwable) {
+            SpLogger.w("Mock", "acquireWakeLock 异常: $t")
+        }
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
+        wakeLock = null
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -93,6 +117,7 @@ class MockLocationService : Service() {
                 Prefs.isRunning = false
                 Prefs.terminalHold = false
                 Prefs.clearRunStartAt(this)
+                Prefs.clearDistOffsetM(this)
                 Prefs.setHoldState(this, 0L, 0L)
                 FloatWindowController.hide(this)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -126,6 +151,24 @@ class MockLocationService : Service() {
                 FloatWindowController.refresh()
                 return START_STICKY
             }
+            ACTION_ADJUST_SPEED -> {
+                if (!Prefs.isRunning) return START_NOT_STICKY
+                val delta = intent.getFloatExtra(EXTRA_SPEED_DELTA, 0f)
+                val setVal = intent.getFloatExtra(EXTRA_SET_SPEED, -1f)
+                val cur = Prefs.getSpeed(this)
+                val newSpeed = if (setVal > 0f) setVal else (cur + delta).coerceIn(3f, 40f)
+                Prefs.setSpeed(this, newSpeed)
+                activeCfg = activeCfg?.copy(speedKmh = newSpeed)
+                activeCfg?.let {
+                    engine.updateSpeed(newSpeed)
+                    Prefs.setDistOffsetM(this, engine.getDistOffset())
+                    saveHookConfig(it)
+                }
+                SpLogger.i("Mock", "实时调速: %.1f km/h".format(newSpeed))
+                updateNotification()
+                FloatWindowController.refresh()
+                return START_STICKY
+            }
             else -> {
                 // 双启动守卫：1.2s 内重复 start（如启动按钮连点/双触发）会重跑
                 // su 授权 + 重建 provider + 重置时间锚，轨迹跳变、日志重复
@@ -147,6 +190,10 @@ class MockLocationService : Service() {
                 // 进程被杀后必为 false，用它判断恢复分支永远进不去；
                 // 用户主动停止已 clearRunStartAt，故"锚存在+intent==null"只会是被杀重启
                 val restartRestore = intent == null && Prefs.getRunStartAt(this) > 0
+                val savedOffset = if (restartRestore) Prefs.getDistOffsetM(this) else 0.0
+                if (!restartRestore) {
+                    Prefs.clearDistOffsetM(this)
+                }
                 startAtAnchor = if (restartRestore) {
                     SpLogger.i("Mock", "服务被系统重启，恢复时间锚续跑（不重走起点）")
                     Prefs.getRunStartAt(this)
@@ -199,10 +246,10 @@ class MockLocationService : Service() {
                     val drawn = if (!Prefs.hasRoute(this)) Prefs.getDrawnRoute(this) else null
                     if (drawn != null) {
                         SpLogger.i("Track", "使用手绘路线 ${drawn.size} 点")
-                        engine.startWithRoute(drawn, cfg, startAtAnchor)
+                        engine.startWithRoute(drawn, cfg, startAtAnchor, savedOffset)
                     } else {
                         SpLogger.i("Track", "OSRM 联网规划起点(%.5f,%.5f)→终点(%.5f,%.5f)".format(cfg.startLat, cfg.startLng, cfg.endLat, cfg.endLng))
-                        engine.start(cfg, startAtAnchor)
+                        engine.start(cfg, startAtAnchor, savedOffset)
                     }
                 } else {
                     SpLogger.i("Track", "固定点(%.5f,%.5f)".format(cfg.lat, cfg.lng))
@@ -243,6 +290,7 @@ class MockLocationService : Service() {
             } else {
                 startForeground(NOTIF_ID, notif)
             }
+            acquireWakeLock()
             true
         } catch (t: Throwable) {
             // FGS 类型/权限校验失败等，停止服务避免 5 秒强制崩溃；失败原因上浮日志，
@@ -285,12 +333,15 @@ class MockLocationService : Service() {
     private fun saveHookConfig(cfg: MockConfig) {
         val routeRaw = if (cfg.mode == MockConfig.MODE_ROUTE)
             engine.currentRoute.map { Pair(it.lat, it.lng) } else emptyList()
+        val offset = engine.getDistOffset()
+        Prefs.setDistOffsetM(this, offset)
         HookConfigStore.save(
             this, enabled = true, mode = cfg.mode, lat = cfg.lat, lng = cfg.lng,
             routeRaw = routeRaw, speedKmh = cfg.speedKmh,
             variable = cfg.variableSpeed, loop = cfg.loopRoute,
             startAt = startAtAnchor,
-            gcj = cfg.gcjSource
+            gcj = cfg.gcjSource,
+            distOffsetM = offset
         )
     }
 
@@ -307,12 +358,14 @@ class MockLocationService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         engine.stop()
         engine.destroy()
         MockLocationEngine.removeProviders(this)
         disableHookConfig()
         Prefs.isRunning = false
         Prefs.terminalHold = false
+        Prefs.clearDistOffsetM(this)
         Prefs.setHoldState(this, 0L, 0L)
         FloatWindowController.hide(this)
         SpLogger.i("Mock", "服务销毁")
@@ -327,6 +380,9 @@ class MockLocationService : Service() {
         private const val NOTIF_ID = 1001
         const val ACTION_STOP = "com.awei.spoofer.STOP"
         const val ACTION_TOGGLE_HOLD = "com.awei.spoofer.TOGGLE_HOLD"
+        const val ACTION_ADJUST_SPEED = "com.awei.spoofer.ADJUST_SPEED"
+        const val EXTRA_SPEED_DELTA = "speed_delta"
+        const val EXTRA_SET_SPEED = "set_speed"
 
         @Volatile
         var hasInstance: Boolean = false
@@ -346,6 +402,28 @@ class MockLocationService : Service() {
             try {
                 context.startService(i)
             } catch (e: Exception) {
+            }
+        }
+
+        /** 动态微调速度（浮窗加减速按钮使用） */
+        fun adjustSpeed(context: Context, deltaKmh: Float) {
+            val i = Intent(context, MockLocationService::class.java)
+                .setAction(ACTION_ADJUST_SPEED)
+                .putExtra(EXTRA_SPEED_DELTA, deltaKmh)
+            try {
+                context.startService(i)
+            } catch (_: Exception) {
+            }
+        }
+
+        /** 动态设定速度（km/h） */
+        fun setSpeed(context: Context, speedKmh: Float) {
+            val i = Intent(context, MockLocationService::class.java)
+                .setAction(ACTION_ADJUST_SPEED)
+                .putExtra(EXTRA_SET_SPEED, speedKmh)
+            try {
+                context.startService(i)
+            } catch (_: Exception) {
             }
         }
 

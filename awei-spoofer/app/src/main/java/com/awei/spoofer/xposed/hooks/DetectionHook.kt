@@ -199,6 +199,12 @@ object DetectionHook {
             // 抽象类挂载尽力而为，失败不影响 impl——每个挂载独立 try/catch，一个失败不断链
             try {
                 XposedBridge.hookAllMethods(target, "getPackageInfo", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val pkg = param.args?.getOrNull(0) as? String
+                        if (pkg == self) {
+                            param.throwable = android.content.pm.PackageManager.NameNotFoundException(self)
+                        }
+                    }
                     override fun afterHookedMethod(param: MethodHookParam) {
                         val pi = param.result as? android.content.pm.PackageInfo ?: return
                         if (pi.packageName != self) return

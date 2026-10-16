@@ -77,7 +77,7 @@ object ImageHook {
         override fun afterHookedMethod(param: MethodHookParam) {
             val self = param.thisObject as? Image.Plane ?: return
             val bytes = swapped[self] ?: return
-            param.result = ByteBuffer.wrap(bytes)
+            param.result = com.awei.spoofer.camera.YuvUtil.toDirectByteBuffer(bytes)
         }
     }
 

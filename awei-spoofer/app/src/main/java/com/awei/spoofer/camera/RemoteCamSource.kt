@@ -642,6 +642,13 @@ object RemoteCamSource {
                     if (!isCsd) nextPtsUs += 1_000_000L / 30
                 }
             }
+            // 消费输出缓冲并渲染至 reader.surface（render = true 驱动帧渲入，触发 setOnImageAvailableListener）
+            val info = MediaCodec.BufferInfo()
+            var outIdx = dec.dequeueOutputBuffer(info, 0)
+            while (outIdx >= 0) {
+                dec.releaseOutputBuffer(outIdx, true)
+                outIdx = dec.dequeueOutputBuffer(info, 0)
+            }
         } catch (t: Throwable) {
         }
     }
