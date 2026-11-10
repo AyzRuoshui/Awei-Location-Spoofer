@@ -79,6 +79,21 @@ class CameraFragment : Fragment() {
             HookConfigStore.setCamera(ctx, HookConfigStore.cameraEnabled(ctx), HookConfigStore.cameraVideoUri(ctx), mirror = checked)
         }
 
+        // Frame compensation angle: host apps rotate their preview surfaces differently,
+        // so the same upright source frame can appear mis-oriented in one host and fine
+        // in another. Cycles 0→90→180→270; applies immediately (renderers rebuild on
+        // the next config poll, no host restart needed).
+        val btnRotate = v.findViewById<Button>(R.id.btn_rotate_offset)
+        fun refreshRotateBtn() {
+            btnRotate.text = "画面补偿：${HookConfigStore.cameraRotateOffset(ctx)}°（点击切换）"
+        }
+        refreshRotateBtn()
+        btnRotate.setOnClickListener {
+            val next = (HookConfigStore.cameraRotateOffset(ctx) + 90) % 360
+            HookConfigStore.setCameraRotateOffset(ctx, next)
+            refreshRotateBtn()
+        }
+
         swCam.setOnCheckedChangeListener { _, checked ->
             val remote = rbRemote.isChecked
             val network = rbNetwork.isChecked

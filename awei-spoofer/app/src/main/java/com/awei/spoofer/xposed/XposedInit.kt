@@ -217,6 +217,14 @@ class XposedInit : IXposedHookLoadPackage {
                 val enabled = queryBoolean(ctx, "cam_enabled") ?: false
                 val source = queryString(ctx, "cam_source") ?: "file"
                 val mirror = queryBoolean(ctx, "cam_mirror") ?: false
+                // Frame compensation angle (0/90/180/270): hot-reload on config poll,
+                // EglSurfaceRenderer rebuilds itself when the value changes
+                val rotOff = (queryString(ctx, "cam_rotate_offset")?.trim()?.toIntOrNull() ?: 0)
+                    .let { ((it % 360) + 360) % 360 }
+                if (rotOff != StreamManager.rotateOffset) {
+                    XLog.i("Frame rotation offset ${StreamManager.rotateOffset} → ${rotOff}")
+                    StreamManager.rotateOffset = rotOff
+                }
                 var mirrorChanged = false
                 val wasActive = StreamManager.cameraActive
                 if (mirror != StreamManager.mirror) {

@@ -64,6 +64,18 @@ object StreamManager {
     @Volatile
     var mirror: Boolean = false
 
+    /**
+     * Frame compensation angle (0/90/180/270, clockwise).
+     *
+     * Host apps differ in how they rotate the preview surface they hand to the camera
+     * stack; the same upright source frame can appear with a different orientation in
+     * different hosts. The offset is applied on the produced-frame side
+     * (captureJpeg / currentFrameNv21) and threaded into EglSurfaceRenderer for the
+     * preview path. Configurable at runtime; changing it rebuilds affected renderers.
+     */
+    @Volatile
+    var rotateOffset: Int = 0
+
     /** 远程摄像头源模式（双机）：输出面由 RemoteCamSource 绘制远程帧 */
     @Volatile
     var useRemote: Boolean = false
@@ -454,7 +466,9 @@ object StreamManager {
                 }
                 val fitted = YuvUtil.fitBitmap(bmp, width.coerceAtLeast(1), height.coerceAtLeast(1))
                 val mirrored = if (mirror) YuvUtil.mirrorBitmap(fitted) else fitted
-                val rotated = if (rotation != 0) YuvUtil.rotate(mirrored, rotation.toFloat()) else mirrored
+                // Apply the runtime compensation angle on top of the caller-requested rotation
+                val totalRot = ((rotation + rotateOffset) % 360 + 360) % 360
+                val rotated = if (totalRot != 0) YuvUtil.rotate(mirrored, totalRot.toFloat()) else mirrored
                 val jpeg = YuvUtil.bitmapToJpeg(rotated)
                 // 中间产物统一回收（LinkedHashSet 去重同一实例）
                 val chain = LinkedHashSet<Bitmap>()
@@ -480,9 +494,12 @@ object StreamManager {
                 }
                 val fitted = YuvUtil.fitBitmap(bmp, width.coerceAtLeast(1), height.coerceAtLeast(1))
                 val mirrored = if (mirror) YuvUtil.mirrorBitmap(fitted) else fitted
-                val nv21 = YuvUtil.bitmapToNv21(mirrored, width, height)
+                // Apply the runtime compensation angle (same as captureJpeg)
+                val rotOff = ((rotateOffset % 360) + 360) % 360
+                val upright = if (rotOff != 0) YuvUtil.rotate(mirrored, rotOff.toFloat()) else mirrored
+                val nv21 = YuvUtil.bitmapToNv21(upright, width, height)
                 val chain = LinkedHashSet<Bitmap>()
-                chain.add(bmp); chain.add(fitted); chain.add(mirrored)
+                chain.add(bmp); chain.add(fitted); chain.add(mirrored); chain.add(upright)
                 for (b in chain) b.recycle()
                 nv21
             } catch (t: Throwable) {
@@ -547,6 +564,7 @@ class RelayStreamer(
     private var worker: HandlerThread? = null
     private val running = AtomicBoolean(false)
     private var eglRenderer: EglSurfaceRenderer? = null
+    private var eglRendererRot: Int = -1
     // EGL 初始化失败后本实例永久降级 Canvas（防每帧重试刷日志）；新中转实例会重新尝试 EGL
     private var eglDisabled = false
     private var eglFailStreak = 0
@@ -620,10 +638,17 @@ class RelayStreamer(
             // （MI 6/Adreno 实测预览砖红）；EGL swapBuffers 与解码器同一条供帧路径，
             // 且对 MediaRecorder 编码器输入面（Canvas 拒收）天然可用
             if (!eglDisabled) {
+                // Rebuild the renderer if the compensation angle changed (the angle is
+                // baked into the texture coordinates; a live instance cannot pick it up)
+                if (eglRenderer != null && eglRendererRot != StreamManager.rotateOffset) {
+                    eglRenderer?.release()
+                    eglRenderer = null
+                }
                 if (eglRenderer == null) {
-                    val r = EglSurfaceRenderer(appSurface, src, StreamManager.mirror)
+                    val r = EglSurfaceRenderer(appSurface, src, StreamManager.mirror, StreamManager.rotateOffset)
                     if (r.init()) {
                         eglRenderer = r
+                        eglRendererRot = StreamManager.rotateOffset
                         logPathOnce(
                             "中转：绘制通道=EGL14/GLES20 硬件渲染 " +
                             "目标面=${r.surfaceWidth}x${r.surfaceHeight}", false
@@ -866,6 +891,7 @@ class ImageStreamer(
     private val running = AtomicBoolean(false)
     private var worker: HandlerThread? = null
     private var eglRenderer: EglSurfaceRenderer? = null
+    private var eglRendererRot: Int = -1
     // EGL 初始化失败后本实例永久降级 Canvas（防每帧重试刷日志）；新流实例会重新尝试 EGL
     private var eglDisabled = false
     private var eglFailStreak = 0
@@ -901,10 +927,17 @@ class ImageStreamer(
         // "投帧不上屏"——MI 6/Adreno 实测 lockCanvas 返非 null、绘制投递全程无错、
         // 预览仍显示未初始化脏纹理（砖红色）。EGL swapBuffers 与解码器同一条供帧路径
         if (!eglDisabled) {
+            // Rebuild the renderer if the compensation angle changed (angle is baked
+            // into the texture coordinates; a live instance cannot pick it up)
+            if (eglRenderer != null && eglRendererRot != StreamManager.rotateOffset) {
+                eglRenderer?.release()
+                eglRenderer = null
+            }
             if (eglRenderer == null) {
-                val r = EglSurfaceRenderer(appSurface, bitmap, mirror)
+                val r = EglSurfaceRenderer(appSurface, bitmap, mirror, StreamManager.rotateOffset)
                 if (r.init()) {
                     eglRenderer = r
+                    eglRendererRot = StreamManager.rotateOffset
                     logPathOnce(
                         "照片源：绘制通道=EGL14/GLES20 硬件渲染 " +
                         "目标面=${r.surfaceWidth}x${r.surfaceHeight}", false

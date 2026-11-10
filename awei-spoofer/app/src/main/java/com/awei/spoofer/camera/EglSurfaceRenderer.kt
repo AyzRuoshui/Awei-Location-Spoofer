@@ -31,6 +31,7 @@ class EglSurfaceRenderer(
     private val surface: Surface,
     private val bitmap: Bitmap,
     private val mirror: Boolean,
+    rotateOffsetDeg: Int = 0,
 ) {
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -45,6 +46,16 @@ class EglSurfaceRenderer(
 
     private var vertexBuffer: FloatBuffer? = null
     private var texCoordBuffer: FloatBuffer? = null
+
+    /**
+     * Frame compensation angle (0/90/180/270, clockwise), from StreamManager.rotateOffset.
+     *
+     * Some host apps apply their own display rotation to the preview surface while others
+     * do not; a single upright source frame can therefore appear differently oriented
+     * across hosts. Applying the offset by remapping texture coordinates avoids an extra
+     * full-bitmap copy per frame.
+     */
+    private val rotateOffset: Int = ((rotateOffsetDeg % 360) + 360) % 360
 
     var surfaceWidth = 0
         private set
@@ -229,12 +240,34 @@ class EglSurfaceRenderer(
             val leftU = if (mirror) uMax else uMin
             val rightU = if (mirror) uMin else uMax
 
-            val texCoords = floatArrayOf(
-                leftU, vMax,
-                rightU, vMax,
-                leftU, vMin,
-                rightU, vMin,
-            )
+            // Remap corner texture coordinates by compensation angle.
+            // Vertex order is fixed: bottom-left / bottom-right / top-left / top-right.
+            val texCoords = when (rotateOffset) {
+                90 -> floatArrayOf(
+                    rightU, vMax,
+                    rightU, vMin,
+                    leftU, vMax,
+                    leftU, vMin,
+                )
+                180 -> floatArrayOf(
+                    rightU, vMin,
+                    leftU, vMin,
+                    rightU, vMax,
+                    leftU, vMax,
+                )
+                270 -> floatArrayOf(
+                    leftU, vMin,
+                    leftU, vMax,
+                    rightU, vMin,
+                    rightU, vMax,
+                )
+                else -> floatArrayOf(
+                    leftU, vMax,
+                    rightU, vMax,
+                    leftU, vMin,
+                    rightU, vMin,
+                )
+            }
             texCoordBuffer = ByteBuffer.allocateDirect(texCoords.size * 4)
                 .order(ByteOrder.nativeOrder())
                 .asFloatBuffer()

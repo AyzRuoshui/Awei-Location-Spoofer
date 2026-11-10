@@ -68,6 +68,21 @@ object HookConfigStore {
     fun cameraVideoUri(context: Context): String? = sp(context).getString("cam_video", null)
     fun cameraMirror(context: Context): Boolean = sp(context).getBoolean("cam_mirror", false)
 
+    /**
+     * Frame compensation angle (0/90/180/270, clockwise) exposed to the host config
+     * query surface. Different host apps rotate their preview surfaces differently;
+     * exposing the angle lets the produced frame side and the EGL preview path share
+     * one configurable value, toggled at runtime from the camera settings screen.
+     */
+    fun cameraRotateOffset(context: Context): Int =
+        ((sp(context).getInt("cam_rotate_offset", 0) % 360) + 360) % 360
+
+    fun setCameraRotateOffset(context: Context, deg: Int) {
+        val norm = ((deg % 360) + 360) % 360
+        sp(context).edit().putInt("cam_rotate_offset", norm).apply()
+        SpLogger.i("Cam", "Frame rotation offset -> ${norm} deg")
+    }
+
     // ---- 虚拟摄像头源：本地视频 / 远程手机（双机模式）/ 网络直播流（RTSP/RTMP/HTTP）----
     const val CAM_SOURCE_FILE = "file"
     const val CAM_SOURCE_IMAGE = "image"

@@ -161,6 +161,21 @@
                     android:textColor="@color/text_secondary"
                     android:text="视频画面左右翻转，用于目标 App 调用前置摄像头时保持自然。切换后重启目标 App 生效。" />
 
+                <Button
+                    android:id="@+id/btn_rotate_offset"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="12dp"
+                    android:text="画面补偿：0°（点击切换）" />
+
+                <TextView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:textSize="12sp"
+                    android:textColor="@color/text_secondary"
+                    android:text="如果目标 App 里预览画面方向不对（倒置或横躺），点这里循环切换 0°→90°→180°→270°，切到摆正为止。不同 App 的预览朝向可能不同，各自单独调即可。改动即时生效，无需重启目标 App。" />
+
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

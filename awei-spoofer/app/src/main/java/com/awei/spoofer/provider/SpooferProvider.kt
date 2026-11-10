@@ -82,6 +82,7 @@ class SpooferProvider : ContentProvider() {
             "cam_enabled" -> HookConfigStore.cameraEnabled(ctx).toString()
             "cam_video" -> HookConfigStore.cameraVideoUri(ctx)
             "cam_mirror" -> HookConfigStore.cameraMirror(ctx).toString()
+            "cam_rotate_offset" -> HookConfigStore.cameraRotateOffset(ctx).toString()
             "cam_source" -> HookConfigStore.cameraSource(ctx)
             "cam_link_mode" -> HookConfigStore.cameraLinkMode(ctx)
             "cam_remote_addr" -> HookConfigStore.cameraRemoteAddr(ctx)
