@@ -13,8 +13,8 @@ android {
         applicationId = "com.awei.remotecam"
         minSdk = 21
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.0.4"
+        versionCode = 27
+        versionName = "2.0.7"
     }
 
     val ksPropsFile = rootProject.file("keystore.properties")

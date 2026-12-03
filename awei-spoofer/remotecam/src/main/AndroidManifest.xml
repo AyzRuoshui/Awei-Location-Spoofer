@@ -1,19 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- 2026-12-01 拆分：本 APK 已改为**纯远控**（远程触控/截图/shell/装包）。
+         原「远程摄像头」（H.264 推流）功能随本次拆分删除，CAMERA / FOREGROUND_SERVICE_CAMERA
+         等权限一并移除。主 App 的摄像头 Hook 走本地照片 camera_source.jpg，不依赖本 APK。 -->
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
-        android:label="阿伟远程摄像头"
+        android:label="阿伟远程控制"
         android:icon="@drawable/ic_launcher"
         android:theme="@android:style/Theme.Material.Light.DarkActionBar"
-        android:allowBackup="false">
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
@@ -25,9 +31,25 @@
             </intent-filter>
         </activity>
 
+        <!-- 远控前台服务：注册 relay v2 长连接 + 拉起 uid=0 守护进程 -->
         <service
-            android:name=".CamServerService"
+            android:name=".agent.RemoteAgentService"
             android:exported="false"
-            android:foregroundServiceType="camera" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="remotedebug" />
+        </service>
+
+        <!-- 开机自启：断电重连后自动恢复远控通道 -->
+        <receiver
+            android:name=".agent.AgentBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">阿伟运动基线采集</string>
+
+    <!-- 录制服务 -->
+    <string name="rec_notification_channel">运动录制服务</string>
+    <string name="rec_notif_title">运动录制进行中</string>
+
+    <!-- 主界面 -->
+    <string name="rec_start">开始录制</string>
+    <string name="rec_stop">停止录制</string>
+    <string name="rec_upload">上传到服务器</string>
+    <string name="uploading">正在上传…</string>
+    <string name="perm_needed">请先授予全部权限</string>
+
+    <string name="session_verify">校验</string>
+    <string name="session_delete">删除</string>
+
+    <string name="card_rec_title">运动录制（真人基线采集）</string>
+    <string name="card_rec_hint">佩戴手机正常跑步即可。录制真实 GPS 与传感器数据流，作为回放基线。</string>
+    <string name="card_sessions_title">录制会话</string>
+    <string name="card_sessions_hint">点「校验」用回放引擎同源解析器检查文件可用性；联网后点「上传」推到服务器。</string>
+    <string name="card_log_title">运行日志</string>
+    <string name="card_crash_title">上次崩溃</string>
+</resources>

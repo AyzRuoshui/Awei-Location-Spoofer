@@ -64,4 +64,45 @@ object Settings {
         sp(ctx).edit().putString("devid", id).apply()
         return id
     }
+
+    // ---- 远控 Agent（2026-12-01 从主 App 拆分过来）----
+
+    /**
+     * 远控开关。默认**关**（与主 App 旧行为一致：实验室机才开，避免普通用户误开）。
+     * 开启后：拉起前台服务 → 注册 relay v2 → 拉起 uid=0 的 app_process 守护进程。
+     */
+    fun agentEnabled(ctx: Context): Boolean = sp(ctx).getBoolean("agent_enabled", false)
+
+    fun setAgentEnabled(ctx: Context, v: Boolean) {
+        sp(ctx).edit().putBoolean("agent_enabled", v).apply()
+    }
+
+    /**
+     * 远控拨入鉴权 Token。
+     *
+     * relay 本身**不做鉴权**（任何知道 6 位 ID 的人都能拨入），所以这里补一道：
+     * 拨通后首帧必须 `{t:"auth", token:<这个值>}`，不匹配直接断开。
+     *
+     * 默认值为空，请在设置页填写你自己的中转服务器 Token，
+     * 这样服务端 `awei_api.DEVICE_TOKEN` 不用改，`/api/run` 一行都不用动。
+     * 用户可在设置页重新生成。
+     */
+    fun agentToken(ctx: Context): String {
+        val s = sp(ctx)
+        val cur = s.getString("agent_token", null)
+        if (cur != null && cur.isNotBlank()) return cur
+        val t = DEFAULT_AGENT_TOKEN
+        s.edit().putString("agent_token", t).apply()
+        return t
+    }
+
+    fun regenAgentToken(ctx: Context): String {
+        val r = SecureRandom()
+        val t = (0 until 24).joinToString("") { "0123456789abcdef"[r.nextInt(16)].toString() }
+        sp(ctx).edit().putString("agent_token", t).apply()
+        return t
+    }
+
+    /** 与主 App / 服务端 `AWEL_WEB_TOKEN` 默认值一致 */
+    const val DEFAULT_AGENT_TOKEN = ""
 }

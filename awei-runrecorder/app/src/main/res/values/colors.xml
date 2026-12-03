@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#6A1B9A</color>
+    <color name="primary_dark">#4A148C</color>
+    <color name="accent">#FF8F00</color>
+    <color name="ic_launcher_background">#4A148C</color>
+
+    <color name="state_ok">#4CAF50</color>
+    <color name="state_warn">#FFA726</color>
+    <color name="state_fail">#EF5350</color>
+    <color name="text_secondary">#9E9E9E</color>
+    <color name="text_primary">#E6E1E5</color>
+    <color name="primary_light">#CE93D8</color>
+    <color name="console_bg">#1E1E1E</color>
+    <color name="console_text">#D0D0D0</color>
+</resources>
