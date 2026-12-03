@@ -6,7 +6,7 @@ Endpoints:
   GET  /*                          - static files from /opt/download
   GET  /remote                     - 云端 Web 远控控制台（HTML）
   GET  /remote/ws                  - 云端 Web 远控 WebSocket 桥接（→ 127.0.0.1:1234 relay）
-  POST /upload_wxapkg?name=<file>  - WeChat mini-program package upload (<=50MB) -> /opt/download/wxapkg/
+  POST /upload_wxapkg?name=<file>  - base package upload (<=50MB) -> /opt/download/wxapkg/
   POST /upload_rec?name=<file>     - run-recording upload (<=300MB, runrec_*.jsonl.gz) -> /opt/download/rec/
 
 为什么 /remote 挂在这里：外网只映射了 36092→7777 与 27184→1234，

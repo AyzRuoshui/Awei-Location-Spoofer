@@ -58,11 +58,11 @@ class ReplayData private constructor(
 
     /**
      * 回放位置解析（1.1.44 几何×动力学解耦核心）：
-     * - route 为空 = 纯圈回放（实录几何，操场圈循环）；
-     * - route 非空（densify 后）= 沿画线/目标点路径按实录速度曲线推进——
+     * - route 为空 = 纯圈回放（实录几何，环线循环）；
+     * - route 非空（densify 后）= 沿画线路径按实录速度曲线推进——
      *   progress = 实录累计里程（基线每循环一圈即在路径上推进 lapDistM 米），
      *   走/跑步段的推进速度就是实录里那段的真实速度；loop=false 到路径终点冻结。
-     * 朝向：画线模式取路径切线（实录朝向属于操场圈）；速度/精度/海拔恒取实录。
+     * 朝向：画线模式取路径切线（实录朝向属于环线）；速度/精度/海拔恒取实录。
      * zeroSpeed=true（目标达成/路径到头/暂停）时速度归零。
      */
     fun resolvePos(route: List<TrackMath.Pt>?, loop: Boolean, warpedSec: Double, zeroSpeed: Boolean): GpsSample {

@@ -17,10 +17,17 @@ data class MockConfig(
     val loopRoute: Boolean = true,
     // 选点坐标是否为 GCJ-02 视觉值（高德瓦片源=true；ArcGIS/OSM=WGS-84 直接用）
     val gcjSource: Boolean = false,
+    // 回放模式（真数据基线）：replayFile = records/ 下的录制包文件名
+    val replayFile: String = "",
+    val replayFactor: Double = 1.15,
+    val replayTargetM: Double = 2100.0,
+    // 几何×动力学解耦：非空 = 沿该路径按实录速度曲线推进；空 = 纯圈回放（实录环线循环）
+    val replayRoute: List<Pair<Double, Double>> = emptyList(),
 ) {
     companion object {
         const val MODE_FIXED = 0
         const val MODE_ROUTE = 1
+        const val MODE_REPLAY = 2
     }
 }
 

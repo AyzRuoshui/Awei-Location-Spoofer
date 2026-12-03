@@ -4,11 +4,13 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.awei.spoofer.data.HookConfigStore
 import com.awei.spoofer.data.HookStatusStore
 import com.awei.spoofer.data.SpLogger
+import java.io.File
 
 /**
  * 导出的配置 Provider：Hook 进程（目标 App uid）通过
@@ -31,6 +33,24 @@ class SpooferProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+        // 1.1.43 回放基线取流：Hook 进程经 content://.../replay_baseline?name=runrec_*.jsonl.gz
+        // 拿录制包 fd。防探测三重门：文件名白名单 + 仅当当前配置 enabled 且 mode=回放 +
+        // 名称与配置一致（第三方 App 探测/任意读取均落空）
+        if (uri.path.orEmpty().contains("replay_baseline")) {
+            val ctx = context ?: return null
+            val name = uri.getQueryParameter("name") ?: return null
+            if (!Regex("runrec_[0-9_]+\\.jsonl\\.gz").matches(name)) return null
+            val c = HookConfigStore.parse(HookConfigStore.json(ctx))
+            if (c == null || !c.enabled || c.mode != 2 || c.replayFile != name) return null
+            val f = java.io.File(
+                java.io.File(ctx.getExternalFilesDir(null) ?: ctx.filesDir, "records"), name
+            )
+            return try {
+                if (f.isFile) ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY) else null
+            } catch (_: Throwable) {
+                null
+            }
+        }
         if (!uri.path.orEmpty().contains("video")) return null
         val ctx = context ?: return null
         // 1.1.5 防探测：cam_enabled=false 时直接返 null——检测方探
@@ -38,12 +58,96 @@ class SpooferProvider : ContentProvider() {
         // 本就不该有视频可拿）。Hook 代码只在 queryBoolean(cam_enabled)=true 后才
         // 调 openFile，故此分支不影响合法调用
         if (!HookConfigStore.cameraEnabled(ctx)) return null
-        val videoUri = HookConfigStore.cameraVideoUri(ctx) ?: return null
-        return try {
-            ctx.contentResolver.openFileDescriptor(Uri.parse(videoUri), "r")
-        } catch (t: Throwable) {
-            null
+        val videoUri = HookConfigStore.cameraVideoUri(ctx)
+        val source = HookConfigStore.cameraSource(ctx)
+
+        // 1. 优先尝试从原 videoUri 打开（支持 file://、绝对路径或 content://）
+        var pfd: ParcelFileDescriptor? = null
+        if (!videoUri.isNullOrBlank()) {
+            pfd = try {
+                val parsed = Uri.parse(videoUri)
+                when (parsed.scheme) {
+                    "file" -> {
+                        val path = parsed.path
+                        if (path != null) {
+                            val f = File(path)
+                            if (f.isFile && f.length() > 0) {
+                                ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+                            } else null
+                        } else null
+                    }
+                    "content" -> ctx.contentResolver.openFileDescriptor(parsed, "r")
+                    else -> {
+                        val f = File(videoUri)
+                        if (f.isFile && f.length() > 0) {
+                            ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+                        } else null
+                    }
+                }
+            } catch (t: Throwable) {
+                SpLogger.w("Cam", "SpooferProvider 从 videoUri 打开失败: $t, 准备回退私有目录")
+                null
+            }
         }
+        if (pfd != null) return pfd
+
+        // 2. 防爆回退：若原 URI 失效/相册被清理，自动从 App 私有目录寻找持久化文件
+        val isImage = source == HookConfigStore.CAM_SOURCE_IMAGE
+        val candidates = if (isImage) {
+            listOf(
+                File(ctx.filesDir, "camera_source.jpg"),
+                File(ctx.filesDir, "camera_source.png"),
+                File(ctx.filesDir, "camera_source.mp4")
+            )
+        } else {
+            listOf(
+                File(ctx.filesDir, "camera_source.mp4"),
+                File(ctx.filesDir, "camera_source.jpg"),
+                File(ctx.filesDir, "camera_source.png")
+            )
+        }
+
+        for (cand in candidates) {
+            if (cand.isFile && cand.length() > 0) {
+                try {
+                    val fallbackPfd = ParcelFileDescriptor.open(cand, ParcelFileDescriptor.MODE_READ_ONLY)
+                    if (fallbackPfd != null) {
+                        SpLogger.i("Cam", "SpooferProvider 回退私有目录恢复源: ${cand.name}")
+                        // 自愈修复配置中的持久化 URI
+                        HookConfigStore.setCamera(
+                            ctx, enabled = true, videoUri = Uri.fromFile(cand).toString(),
+                            mirror = HookConfigStore.cameraMirror(ctx)
+                        )
+                        return fallbackPfd
+                    }
+                } catch (t: Throwable) {
+                    SpLogger.w("Cam", "打开私有回退文件 ${cand.name} 失败: $t")
+                }
+            }
+        }
+
+        // 3. 终极防露馅兜底：若私有目录亦无媒体，自动生成 1280x720 黑色占位帧，彻底杜绝返回 null 导致放行物理摄像头
+        if (isImage) {
+            try {
+                val fallbackBmp = File(ctx.filesDir, "camera_source.jpg")
+                val bmp = Bitmap.createBitmap(1280, 720, Bitmap.Config.RGB_565)
+                fallbackBmp.outputStream().use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+                }
+                bmp.recycle()
+                if (fallbackBmp.isFile && fallbackBmp.length() > 0) {
+                    SpLogger.w("Cam", "SpooferProvider 自动生成兜底黑屏照片，守卫物理相机防露馅")
+                    HookConfigStore.setCamera(
+                        ctx, enabled = true, videoUri = Uri.fromFile(fallbackBmp).toString(),
+                        mirror = HookConfigStore.cameraMirror(ctx)
+                    )
+                    return ParcelFileDescriptor.open(fallbackBmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                }
+            } catch (t: Throwable) {
+                SpLogger.e("Cam", "生成兜底防露馅照片异常: $t")
+            }
+        }
+        return null
     }
 
     override fun insert(uri: Uri, values: ContentValues?): Uri? {

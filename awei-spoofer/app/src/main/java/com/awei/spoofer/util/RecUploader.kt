@@ -42,7 +42,7 @@ object RecUploader {
 
     /**
      * 1.1.45：内置基线落盘。录制包原本只存在于录制那台机器的 records/ 私有目录，
-     * 换机即失效——APK assets/baseline/ 内置一份通用基线（vivo 实录操场一圈），
+     * 换机即失效——APK assets/baseline/ 内置一份通用基线（一台设备实录的一圈），
      * records 目录为空时自动拷入，任何设备开箱即用。
      *
      * **1.1.46 修复（P017）**：AGP 的 aapt2 打包会把 `.gz` 资源**透明解压并把名字

@@ -17,4 +17,6 @@
     <string name="speed_label">移动速度: %1$d km/h</string>
     <string name="notification_channel">位置模拟服务</string>
     <string name="notif_title">位置模拟运行中</string>
+    <string name="rec_notification_channel">运动录制服务</string>
+    <string name="rec_notif_title">运动录制进行中</string>
 </resources>

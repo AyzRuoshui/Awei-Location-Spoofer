@@ -40,7 +40,7 @@ import java.util.Locale
  *  1. `devid` 仍为 `awei-daemon-<机型>` —— relay 按 devid 保持远程 ID 稳定，
  *     拆分后设备 rid 由中转服务器映射分配，服务端 API 无需改动。
  *  2. `appPkg` 仍是主 App 包名 `com.awei.spoofer` —— 本进程是「操作手」，
- *     被操作对象是主 App（拉起 Autopilot、读它的日志、装它的新版）。
+ *     被操作对象是主 App（拉起主 App、读它的日志、装它的新版）。
  *
  * 原始注释保留如下：
  *

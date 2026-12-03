@@ -18,7 +18,8 @@ object HookConfigStore {
              variable: Boolean, loop: Boolean, startAt: Long = System.currentTimeMillis(),
              gcj: Boolean = false,
              holdAtMs: Long = Prefs.holdAtMs, holdAccumMs: Long = Prefs.holdAccumMs,
-             distOffsetM: Double = 0.0) {
+             distOffsetM: Double = 0.0,
+             replayFile: String = "", replayFactor: Double = 1.15, replayTargetM: Double = 2100.0) {
         val obj = JSONObject()
         obj.put("enabled", enabled)
         obj.put("mode", mode)
@@ -38,6 +39,10 @@ object HookConfigStore {
         obj.put("holdAt", holdAtMs)
         obj.put("holdAccum", holdAccumMs)
         obj.put("distOffsetM", distOffsetM)
+        // 回放模式（真数据基线）：mode=2 时 Hook 进程经 Provider 拉取基线流
+        obj.put("replayFile", replayFile)
+        obj.put("replayFactor", replayFactor)
+        obj.put("replayTargetM", replayTargetM)
         sp(context).edit().putString("json", obj.toString()).apply()
         // 1.1.14 配置即时推送：Hook 进程的 ContentObserver 秒级响应（15s 轮询降为
         // 兜底）——待命/起跑/暂停切换等轮询会有最长 15s 的"一个在走一个站着"窗口
@@ -151,6 +156,10 @@ object HookConfigStore {
         val holdAtMs: Long,
         val holdAccumMs: Long,
         val distOffsetM: Double = 0.0,
+        // 回放模式（真数据基线）
+        val replayFile: String = "",
+        val replayFactor: Double = 1.15,
+        val replayTargetM: Double = 2100.0,
     )
 
     fun parse(json: String?): HookCfg? {
@@ -179,6 +188,9 @@ object HookConfigStore {
                 holdAtMs = o.optLong("holdAt", 0L),
                 holdAccumMs = o.optLong("holdAccum", 0L),
                 distOffsetM = o.optDouble("distOffsetM", 0.0),
+                replayFile = o.optString("replayFile", ""),
+                replayFactor = o.optDouble("replayFactor", 1.15),
+                replayTargetM = o.optDouble("replayTargetM", 2100.0),
             )
         } catch (e: Exception) {
             null

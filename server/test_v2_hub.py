@@ -34,7 +34,11 @@ os.environ.setdefault("AWEL_API_KEY", "test_tok_xyz")
 
 import v2_hub  # noqa: E402
 import remote_web_server  # noqa: E402
-import awei_api  # noqa: E402
+try:
+    import awei_api  # noqa: E402
+except ImportError:  # 开源库不含一键跑服务端（awei_api 属私有组件）
+    print("SKIP: awei_api not available in the open-source tree")
+    raise SystemExit(0)
 import download_server  # noqa: E402
 
 

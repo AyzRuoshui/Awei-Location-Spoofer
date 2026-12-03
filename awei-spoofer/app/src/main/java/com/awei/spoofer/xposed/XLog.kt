@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit
 object XLog {
 
     /** 当前 Hook 进程名（XposedInit.handleLoadPackage 首行设置）。Hook 日志 tag 带
-     *  完整进程名——旧版只记包名，主进程与 appbrandN（小程序运行时）进程的日志在
+     *  完整进程名——旧版只记包名，主进程与 appbrandN（宿主子进程）进程的日志在
      *  导出里无法分辨，多进程链路排查时不知道哪条日志来自哪个进程 */
     @Volatile
     var processName: String = ""

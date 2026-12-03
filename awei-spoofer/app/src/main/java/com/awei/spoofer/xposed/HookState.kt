@@ -49,7 +49,7 @@ object HookState {
     // 风控做跨会话统计能看出"噪声轨迹一模一样"；同秒位置一致性由秒级缓存保证，不依赖 seed
     private var jitter = GpsJitter(0L)
 
-    // 防自爆生理学硬熔断网关状态（进程内单例守护）
+    // 生理学合理性硬熔断网关状态（进程内单例守护）
     private var lastDeliveredPos: FakePos? = null
     private var lastDeliveredTsMs: Long = 0L
     private var lastSessionStartAt: Long = 0L

@@ -31,7 +31,11 @@ os.environ["AWEL_API_PHOTO_DIR"] = os.path.join(TMP, "photo")
 os.environ["AWEL_API_JOBS_FILE"] = os.path.join(TMP, "api_jobs.json")
 os.makedirs(os.environ["AWEL_API_PHOTO_DIR"], exist_ok=True)
 
-import awei_api  # noqa: E402
+try:
+    import awei_api  # noqa: E402
+except ImportError:  # 开源库不含一键跑服务端（awei_api 属私有组件）
+    print("SKIP: awei_api not available in the open-source tree")
+    raise SystemExit(0)
 
 FAILS = []
 PASSES = []
@@ -56,8 +60,8 @@ CALLS = []
 def fake_sh(cmd, timeout=200.0, seq=1):
     CALLS.append(cmd)
     # 顺序要紧：start_cmd 里也带 photo_path（含 camera_source），必须先判 START
-    if "AUTOPILOT_START" in cmd:
-        return 0, "Starting service: Intent { act=com.awei.spoofer.AUTOPILOT_START }"
+    if "MOCK_TASK_START" in cmd:
+        return 0, "Starting service: Intent { act=com.awei.spoofer.MOCK_TASK_START }"
     if "camera_source" in cmd:
         return 0, "PHOTO_OK size=1024 owner=10000:10000"
     return 0, ""
@@ -66,7 +70,7 @@ def fake_sh(cmd, timeout=200.0, seq=1):
 awei_api.sh = fake_sh
 
 # 打桩：手机侧服务是否在跑（供 get_status 用）
-STATE = {"svc_running": False, "stage": "[Autopilot] 测试用阶段"}
+STATE = {"svc_running": False, "stage": "[MockTask] 测试用阶段"}
 
 
 def fake_device_rpc(payload, timeout=200.0):
@@ -136,7 +140,7 @@ print("\n=== 3. 收尾：服务消失 + 过宽限期 → finished，锁释放 ==
 # 把 running_since 往前推，模拟「已跑很久」
 with awei_api._jobs_lock:
     awei_api._jobs["aaaa1111"]["running_since"] = time.time() - 9999
-patch_status_source(False, "[Autopilot] 已为你停在安全位置")
+patch_status_source(False, "[MockTask] 已为你停在安全位置")
 code3, st3 = awei_api.get_status({"job": ["aaaa1111"]})
 check("get_status 200", code3 == 200)
 check("job_status=finished", st3.get("job_status") == "finished", str(st3.get("job_status")))
@@ -174,7 +178,7 @@ awei_api.get_status({"job": ["dddd4444"]})
 
 
 def fail_sh(cmd, timeout=200.0, seq=1):
-    if "AUTOPILOT_START" in cmd:
+    if "MOCK_TASK_START" in cmd:
         return 0, "Starting service: Intent { }"
     if "camera_source" in cmd:
         return 3, "DOWNLOAD_FAIL size=0"
@@ -253,7 +257,7 @@ print("\n=== 12. H16 兜底：未轮询 ?job= 时上一单已过宽限期，发�
 with awei_api._jobs_lock:
     awei_api._jobs.pop("aaaa0000", None)
     awei_api._jobs["bbbb1111"]["running_since"] = time.time() - 9999
-patch_status_source(False, "[Autopilot] 已为你停在安全位置")
+patch_status_source(False, "[MockTask] 已为你停在安全位置")
 code12, p12 = awei_api.start_run(body(job="cccc2222"))
 check("自动收尾上一单并放行第二单 200", code12 == 200, "got %s %s" % (code12, p12))
 check("上一单已被收尾为 finished", awei_api._jobs["bbbb1111"].get("status") == "finished",

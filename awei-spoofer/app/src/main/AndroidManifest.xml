@@ -36,6 +36,11 @@
             android:exported="false"
             android:foregroundServiceType="location" />
 
+        <service
+            android:name=".engine.rec.RunRecorderService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
         <provider
             android:name=".provider.SpooferProvider"
             android:authorities="com.awei.spoofer.config"
