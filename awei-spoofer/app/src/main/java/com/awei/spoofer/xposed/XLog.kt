@@ -56,6 +56,28 @@ object XLog {
     fun w(msg: String) = log('W', msg)
     fun e(msg: String) = log('E', msg)
 
+    /**
+     * 1.1.45 崩溃捕获专用：同步直写。UncaughtExceptionHandler 触发时进程将死，
+     * 常规 log() 走异步线程池 + binder，必然来不及执行——这里先同步写 LSPosed
+     * 日志（XposedBridge.log），再同步 insert provider 落主 App app.log，
+     * 用户走既有"导日志"流程即可拿到完整崩溃栈。
+     */
+    fun syncWrite(level: Char, msg: String) {
+        try {
+            XposedBridge.log("awei: [$level] $msg")
+        } catch (_: Throwable) {
+        }
+        val ctx = appContext ?: return
+        try {
+            val cv = ContentValues().apply {
+                put("tag", "Hook:${if (processName.isNotBlank()) processName else ctx.packageName}")
+                put("msg", "[$level] $msg")
+            }
+            ctx.contentResolver.insert(Uri.parse("content://com.awei.spoofer.config/log"), cv)
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun log(level: Char, msg: String) {
         try {
             // Hook 进程内才可用（compileOnly 依赖）；主 App 进程若误加载此处静默

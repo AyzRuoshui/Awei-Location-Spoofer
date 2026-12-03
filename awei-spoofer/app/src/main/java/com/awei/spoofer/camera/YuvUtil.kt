@@ -120,6 +120,29 @@ object YuvUtil {
         ByteBuffer.allocateDirect(bytes.size).put(bytes).apply { flip() }
 
     /**
+     * 纯黑 JPEG 兜底（1.1.88 从 Camera1Hook 提到此处共用）。
+     *
+     * 用途：伪造帧抽帧失败时**绝不能把真实相机画面吐给目标 App**。拍照回调已经触发，
+     * 若此处返回 null 或空数组，Camera1 路径会丢弃回调导致 App 挂起，Camera2/CameraX
+     * 路径则会让真实照片落盘——两种都是"伪装失效且留真图"的致命组合。
+     * 因此统一给一张 16×16 纯黑 JPEG：不泄露任何真实画面，也不破坏 App 的拍照流程。
+     *
+     * 空数组仅在连 Bitmap 都构造不出来（极端内存压力）时返回，调用方需自行降级处理。
+     */
+    fun blankJpeg(): ByteArray {
+        return try {
+            val bmp = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+            bmp.eraseColor(0xFF000000.toInt())
+            val out = ByteArrayOutputStream()
+            bmp.compress(Bitmap.CompressFormat.JPEG, 80, out)
+            bmp.recycle()
+            out.toByteArray()
+        } catch (t: Throwable) {
+            byteArrayOf()
+        }
+    }
+
+    /**
      * RGBA Image.Plane → Bitmap（rowStride 感知，1.1.17）：个别机型 ImageReader 的
      * RGBA 行跨度 ≠ 宽×4（行对齐 padding），直接 copyPixelsFromBuffer 整读会把
      * padding 当像素画出斜纹；紧密排布（绝大多数机型）走快路径零开销。

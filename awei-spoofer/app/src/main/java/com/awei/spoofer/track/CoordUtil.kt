@@ -72,6 +72,57 @@ object CoordUtil {
         return Pair(bdLat, bdLng)
     }
 
+    // 百度墨卡托米制投影（BD-09MC）分段拟合系数矩阵
+    private val MCBAND = doubleArrayOf(12890594.86, 8362377.87, 5591021.0, 3481989.83, 1678043.12, 0.0)
+    private val LLBAND = doubleArrayOf(75.0, 60.0, 45.0, 30.0, 15.0, 0.0)
+
+    private val LL2MC = arrayOf(
+        doubleArrayOf(-0.0015702102444, 111320.7020616939, 1704480524535203.0, -10338987376042340.0, 26112667856603880.0, -35149669176653700.0, 26595700718403920.0, -10725012454188240.0, 1800819912950474.0, 82.5),
+        doubleArrayOf(0.0008277824516172526, 111320.7020463578, 647795574.6671607, -4082003173.641316, 10774905663.51142, -15171875531.51559, 12053065338.62167, -5124939663.577472, 913311935.9512032, 67.5),
+        doubleArrayOf(0.00337398766765, 111320.7020202162, 4481351.045890365, -23393751.19931662, 79682215.47186455, -115964993.2797253, 97236711.15602145, -43661946.33752821, 8477230.501135234, 52.5),
+        doubleArrayOf(0.00220636496208, 111320.7020209128, 51751.86112841131, 3796837.749470245, 992013.7397791013, -1221952.21711287, 1340652.697009075, -620943.6990984312, 144416.9293806241, 37.5),
+        doubleArrayOf(-0.0003441963504368392, 111320.7020576856, 278.2353980772752, 2485758.690035394, 6070.750963243378, 54821.18345352118, 9540.606633304236, -2710.55326746645, 1405.483844121726, 22.5),
+        doubleArrayOf(-0.0003218135878613132, 111320.7020701615, 0.00369383431289, 823725.6402795718, 0.46104986909093, 2351.343141331292, 1.58060784298199, 8.77738589078284, 0.37238884252424, 7.45)
+    )
+
+    /**
+     * BD-09LL（百度经纬度）→ BD-09MC（百度墨卡托平面米制坐标）。
+     *
+     * @return Pair(mcY, mcX)，其中 first 为纬度对应的墨卡托米制纵坐标 Y（northing），
+     *         second 为经度对应的墨卡托米制横坐标 X（easting）。
+     */
+    fun bd09ToBd09mc(bdLat: Double, bdLng: Double): Pair<Double, Double> {
+        var lng = bdLng
+        while (lng > 180.0) lng -= 360.0
+        while (lng < -180.0) lng += 360.0
+        val lat = bdLat.coerceIn(-74.0, 74.0)
+
+        val absLng = abs(lng)
+        val absLat = abs(lat)
+
+        var cE: DoubleArray? = null
+        for (i in LLBAND.indices) {
+            if (absLat >= LLBAND[i]) {
+                cE = LL2MC[i]
+                break
+            }
+        }
+        if (cE == null) {
+            cE = LL2MC[LL2MC.size - 1]
+        }
+
+        var mcX = cE[0] + cE[1] * absLng
+        val cC = absLat / cE[9]
+        var mcY = cE[2] + cE[3] * cC + cE[4] * cC * cC + cE[5] * cC * cC * cC +
+                cE[6] * cC * cC * cC * cC + cE[7] * cC * cC * cC * cC * cC +
+                cE[8] * cC * cC * cC * cC * cC * cC
+
+        if (lng < 0) mcX = -mcX
+        if (lat < 0) mcY = -mcY
+
+        return Pair(mcY, mcX)
+    }
+
     private fun transformLat(x: Double, y: Double): Double {
         var ret = -100.0 + 2.0 * x + 3.0 * y + 0.2 * y * y + 0.1 * x * y + 0.2 * sqrt(abs(x))
         ret += (20.0 * sin(6.0 * x * Math.PI) + 20.0 * sin(2.0 * x * Math.PI)) * 2.0 / 3.0

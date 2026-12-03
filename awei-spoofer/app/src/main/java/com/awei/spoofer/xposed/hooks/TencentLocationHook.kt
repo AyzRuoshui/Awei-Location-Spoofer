@@ -9,8 +9,8 @@ import java.lang.reflect.Proxy
 /**
  * 腾讯位置服务 SDK Hook（第 15 模块）。
  *
- * 微信等腾讯系 App 的定位主路径走 TencentLocationManager，不经过系统
- * LocationManager，LocationHook 无法覆盖。这是"微信里定位不生效"
+ * 部分宿主应用的定位主路径走 TencentLocationManager，不经过系统
+ * LocationManager，LocationHook 无法覆盖。这是"该类宿主中定位不生效"
  * 的最常见根因。
  *
  * 方案：hook TencentLocationManager.requestLocationUpdates /
@@ -28,9 +28,10 @@ import java.lang.reflect.Proxy
  */
 object TencentLocationHook {
 
-    // TencentLocation 坐标系常量（接口静态字段，反射读取防版本差异；读不到按公开文档值 1/2）
+    // TencentLocation 坐标系常量（腾讯 SDK 规范值：GCJ02=1, WGS84=0）
     @Volatile private var typeGcj = 1
-    @Volatile private var typeWgs = 2
+    @Volatile private var typeWgs = 0
+    @Volatile private var managerCoordType = 1
 
     // ---- 自驱 1Hz 投递（1.1.14）----
     private class PumpEntry(
@@ -47,99 +48,181 @@ object TencentLocationHook {
     // 最近真实 TencentLocation：合成帧未覆盖方法的透传 backing（接口代理需要实例垫底）
     @Volatile private var lastReal: Any? = null
     @Volatile private var pumpOn = false
+    private val hookedManagers = java.util.Collections.synchronizedSet(mutableSetOf<Class<*>>())
+
     // lazy：模块类装载期不得触碰 Looper（坑 #49）
     private val pumpHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
 
     fun hook(classLoader: ClassLoader) {
-        val locationClass = try {
-            classLoader.loadClass("com.tencent.map.geolocation.TencentLocation")
-        } catch (t: Throwable) {
-            return // 无腾讯 SDK
-        }
-        val listenerClass = try {
-            classLoader.loadClass("com.tencent.map.geolocation.TencentLocationListener")
-        } catch (t: Throwable) {
-            return
-        }
-        val managerClass = try {
-            classLoader.loadClass("com.tencent.map.geolocation.TencentLocationManager")
-        } catch (t: Throwable) {
-            return
-        }
-        try {
-            typeGcj = locationClass.getField("COORDINATE_TYPE_GCJ02").getInt(null)
-            typeWgs = locationClass.getField("COORDINATE_TYPE_WGS84").getInt(null)
-        } catch (t: Throwable) {
-            // 字段缺失：保持文档默认值 GCJ02=1 / WGS84=2
-        }
+        val prefixes = arrayOf("com.tencent.map.geolocation.", "com.tencent.map.geolocation.sapp.")
+        var anyFound = false
 
-        var ok = 0
-        for (name in arrayOf("requestLocationUpdates", "requestSingleFreshLocation")) {
-            val single = name.contains("Single")
+        for (prefix in prefixes) {
+            val locationClass = try {
+                classLoader.loadClass("${prefix}TencentLocation")
+            } catch (_: Throwable) {
+                continue
+            }
+            val listenerClass = try {
+                classLoader.loadClass("${prefix}TencentLocationListener")
+            } catch (_: Throwable) {
+                continue
+            }
+            val managerClass = try {
+                classLoader.loadClass("${prefix}TencentLocationManager")
+            } catch (_: Throwable) {
+                continue
+            }
+
+            if (!hookedManagers.add(managerClass)) continue
+            anyFound = true
+
+            val requestClass = try {
+                classLoader.loadClass("${prefix}TencentLocationRequest")
+            } catch (_: Throwable) {
+                null
+            }
+
             try {
-                XposedBridge.hookAllMethods(managerClass, name, object : XC_MethodHook() {
+                typeGcj = managerClass.getField("COORDINATE_TYPE_GCJ02").getInt(null)
+            } catch (_: Throwable) {
+                try {
+                    typeGcj = requestClass?.getField("COORDINATE_TYPE_GCJ02")?.getInt(null) ?: typeGcj
+                } catch (_: Throwable) {
+                    try {
+                        typeGcj = locationClass.getField("COORDINATE_TYPE_GCJ02").getInt(null)
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            try {
+                typeWgs = managerClass.getField("COORDINATE_TYPE_WGS84").getInt(null)
+            } catch (_: Throwable) {
+                try {
+                    typeWgs = requestClass?.getField("COORDINATE_TYPE_WGS84")?.getInt(null) ?: typeWgs
+                } catch (_: Throwable) {
+                    try {
+                        typeWgs = locationClass.getField("COORDINATE_TYPE_WGS84").getInt(null)
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            var ok = 0
+
+            // 1.1.62：拦截 setCoordinateType 与 getCoordinateType，确保与目标期望一致
+            try {
+                XposedBridge.hookAllMethods(managerClass, "setCoordinateType", object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
-                        // 1.1.32：移除 !HookState.deliverable() 门禁——用户先开小程序再开启伪装时，
-                        // listener 若未被包装则永远进不了 pumps，伪装开启后自驱泵空转；
-                        // wrapListener 内部已有未激活透传逻辑，此处无条件包壳
+                        val t = param.args?.getOrNull(0) as? Int ?: return
+                        managerCoordType = t
+                    }
+                })
+                ok++
+            } catch (t: Throwable) {
+                XLog.w("TencentHook setCoordinateType failed: ${t.message}")
+            }
+
+            try {
+                XposedBridge.hookAllMethods(managerClass, "getCoordinateType", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (HookState.deliverable()) {
+                            param.result = managerCoordType
+                        }
+                    }
+                })
+                ok++
+            } catch (t: Throwable) {
+                XLog.w("TencentHook getCoordinateType failed: ${t.message}")
+            }
+
+            // 1.1.62：拦截 getLastKnownLocation 同步读取，杜绝直接吐出硬件真实物理坐标
+            try {
+                XposedBridge.hookAllMethods(managerClass, "getLastKnownLocation", object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val fp = HookState.current() ?: return
+                        param.result = fakeLocation(param.result ?: lastReal, locationClass, classLoader, fp)
+                    }
+                })
+                ok++
+            } catch (t: Throwable) {
+                XLog.w("TencentHook getLastKnownLocation failed: ${t.message}")
+            }
+
+            for (name in arrayOf("requestLocationUpdates", "requestSingleFreshLocation")) {
+                val single = name.contains("Single")
+                try {
+                    XposedBridge.hookAllMethods(managerClass, name, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val args = param.args ?: return
+                            for (arg in args) {
+                                if (arg != null && (requestClass?.isInstance(arg) == true || arg.javaClass.name.contains("Request"))) {
+                                    try {
+                                        val ct = arg.javaClass.getMethod("getCoordinateType").invoke(arg) as? Int
+                                        if (ct != null) managerCoordType = ct
+                                    } catch (_: Throwable) {}
+                                }
+                            }
+                            // 1.1.32：移除 !HookState.deliverable() 门禁——用户先启动宿主再开启伪装时，
+                            // listener 若未被包装则永远进不了 pumps，伪装开启后自驱泵空转；
+                            // wrapListener 内部已有未激活透传逻辑，此处无条件包壳
+                            for (i in args.indices) {
+                                val arg = args[i] ?: continue
+                                if (listenerClass.isInstance(arg) && !Proxy.isProxyClass(arg.javaClass)) {
+                                    val existing = proxyMap[arg]
+                                    val p = if (existing != null) {
+                                        if (pumps.none { it.orig === arg }) {
+                                            pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
+                                            startPump()
+                                        }
+                                        existing
+                                    } else {
+                                        wrapListener(arg, listenerClass, locationClass, classLoader).also {
+                                            proxyMap[arg] = it
+                                            if (pumps.none { e -> e.orig === arg }) {
+                                                pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
+                                            }
+                                            startPump()
+                                        }
+                                    }
+                                    args[i] = p
+                                    break
+                                }
+                            }
+                        }
+                    })
+                    ok++
+                } catch (t: Throwable) {
+                    XLog.w("TencentHook $name failed: ${t.message}")
+                }
+            }
+            // 1.1.14 removeLocationUpdates 摘除：注册进 manager 的是代理，App 注销传原对象
+            // 换回去才能真注销；同时停掉该 listener 的自驱投递（防幽灵回调）
+            try {
+                XposedBridge.hookAllMethods(managerClass, "removeLocationUpdates", object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
                         val args = param.args ?: return
                         for (i in args.indices) {
-                            val arg = args[i] ?: continue
-                            if (listenerClass.isInstance(arg) && !Proxy.isProxyClass(arg.javaClass)) {
-                                val existing = proxyMap[arg]
-                                val p = if (existing != null) {
-                                    if (pumps.none { it.orig === arg }) {
-                                        pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
-                                        startPump()
-                                    }
-                                    existing
-                                } else {
-                                    wrapListener(arg, listenerClass, locationClass, classLoader).also {
-                                        proxyMap[arg] = it
-                                        if (pumps.none { e -> e.orig === arg }) {
-                                            pumps.add(PumpEntry(arg, listenerClass, locationClass, classLoader, single))
-                                        }
-                                        startPump()
-                                    }
-                                }
-                                args[i] = p
-                                break
+                            val a = args[i] ?: continue
+                            if (listenerClass.isInstance(a)) {
+                                pumps.removeAll { it.orig === a }
+                                proxyMap.remove(a)?.let { args[i] = it }
                             }
                         }
                     }
                 })
                 ok++
             } catch (t: Throwable) {
-                XLog.w("TencentHook $name failed: ${t.message}")
+                XLog.w("TencentHook removeLocationUpdates failed: ${t.message}")
             }
+            XLog.i("TencentLocationHook installed for $prefix (ok/$ok, coordType gcj=$typeGcj wgs=$typeWgs manager=$managerCoordType)")
         }
-        // 1.1.14 removeLocationUpdates 摘除：注册进 manager 的是代理，App 注销传原对象
-        // 换回去才能真注销；同时停掉该 listener 的自驱投递（防幽灵回调）
-        try {
-            XposedBridge.hookAllMethods(managerClass, "removeLocationUpdates", object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val args = param.args ?: return
-                    for (i in args.indices) {
-                        val a = args[i] ?: continue
-                        if (listenerClass.isInstance(a)) {
-                            pumps.removeAll { it.orig === a }
-                            proxyMap.remove(a)?.let { args[i] = it }
-                        }
-                    }
-                }
-            })
-            ok++
-        } catch (t: Throwable) {
-            XLog.w("TencentHook removeLocationUpdates failed: ${t.message}")
-        }
-        XLog.i("TencentLocationHook installed (ok/$ok, coordType gcj=$typeGcj wgs=$typeWgs)")
     }
 
     /** 自驱泵启动（幂等）；登记清空后 tick 自停 */
     private fun startPump() {
         if (pumpOn) return
         pumpOn = true
-        pumpHandler.postDelayed(pumpTick, 300)
+        pumpHandler.postDelayed(pumpTick, 50)
         XLog.i("Tencent 自驱投递启动（1Hz，不依赖 SDK 回调节拍）")
     }
 
@@ -245,9 +328,9 @@ object TencentLocationHook {
 
     /** 创建 TencentLocation 动态代理：getter 返回伪造值，其他方法调用原始对象。
      *  lat/lng 必须落在 getCoordinateType() 声明的坐标系里：fp 是 WGS-84，而腾讯
-     *  默认请求 GCJ-02——直接塞 WGS 值并自称 GCJ02，微信会把它画在腾讯地图
+     *  默认请求 GCJ-02——直接塞 WGS 值并自称 GCJ02，宿主会把它画在 GCJ-02
      *  （GCJ-02 瓦片）的「WGS 数字位置」上，整体偏一个火星偏移量
-     *（大连实测约 450m：1.1.11 微信位置偏到操场西边的根因）。 */
+     *（中纬度地区实测约 450m：1.1.11 位置偏移的根因）。 */
     private fun fakeLocation(
         original: Any?,
         locationClass: Class<*>,
@@ -255,9 +338,13 @@ object TencentLocationHook {
         fp: HookState.FakePos
     ): Any {
         val coordType = try {
-            locationClass.getMethod("getCoordinateType").invoke(original) as? Int ?: typeGcj
+            if (original != null) {
+                locationClass.getMethod("getCoordinateType").invoke(original) as? Int ?: managerCoordType
+            } else {
+                managerCoordType
+            }
         } catch (t: Throwable) {
-            typeGcj
+            managerCoordType
         }
         val (tLat, tLng) = if (coordType == typeWgs) {
             Pair(fp.lat, fp.lng)
@@ -268,7 +355,7 @@ object TencentLocationHook {
                 Pair(fp.lat, fp.lng)
             }
         }
-        return Proxy.newProxyInstance(classLoader, arrayOf(locationClass)) { _, method, args ->
+        return Proxy.newProxyInstance(classLoader, arrayOf(locationClass)) { proxy, method, args ->
             when (method.name) {
                 "getLatitude" -> tLat
                 "getLongitude" -> tLng
@@ -295,10 +382,10 @@ object TencentLocationHook {
                     }
                 }
                 "getTime" -> System.currentTimeMillis()
-                // 1.1.32：开机相对时间戳（毫秒/纳秒）。微信 AppBrandLocationManager 收到回调时
+                // 1.1.32：开机相对时间戳（毫秒/纳秒）。宿主的相对时间管理器收到回调时
                 // 会对比 elapsedRealtime 判断是否为过期/重复帧。旧实现未拦截，original==null 时
-                // 恒返回 0L，有 original 时返回旧的固定时间戳不递增，微信静默判定为旧帧全量 drop
-                //（导致小程序常驻"正在确认定位，请稍候"，跑步里程不走，暂停再开始闪现跃迁的致命根因）
+                // 恒返回 0L，有 original 时返回旧的固定时间戳不递增，宿主静默判定为旧帧全量 drop
+                //（导致宿主常驻"正在确认定位，请稍候"，位移不推进，暂停再开始闪现跃迁的致命根因）
                 "getElapsedRealtime", "getElapsedRealTime", "getElapsedRealtimeMillis" ->
                     android.os.SystemClock.elapsedRealtime()
                 "getElapsedRealtimeNanos" ->
@@ -306,7 +393,7 @@ object TencentLocationHook {
                 // 腾讯 SDK 专属 isMockGps 返回 int (0=非mock, 1=mock)，isMock 返回 boolean/int
                 "isMockGps" -> 0
                 "isMock" -> if (method.returnType == java.lang.Boolean.TYPE || method.returnType == java.lang.Boolean::class.java) false else 0
-                // 额外信息与卫星数：微信读取 Extra 中的卫星数判定搜星状态，补齐防止 NPE 或搜星数不足
+                // 额外信息与卫星数：宿主读取 Extra 中的卫星数判定搜星状态，补齐防止 NPE 或搜星数不足
                 "getExtra", "getExtras" -> {
                     val bundle = if (original != null) {
                         try {
@@ -325,9 +412,12 @@ object TencentLocationHook {
                 "getGPSRssi", "getGpsRssi" -> 3
                 "getSourceProvider" -> if (method.returnType == String::class.java) "gps" else 1
                 "getCoordinateType" -> coordType
-                "hashCode" -> System.identityHashCode(original)
-                "equals" -> (args?.getOrNull(0) as Any?) === original
-                "toString" -> "TencentLocation{provider='gps',latitude=${tLat},longitude=${tLng},altitude=${fp.altitude},accuracy=5.0,time=${System.currentTimeMillis()}}"
+                "hashCode" -> if (original != null) System.identityHashCode(original) else System.identityHashCode(proxy)
+                "equals" -> {
+                    val other = args?.getOrNull(0)
+                    other === proxy || (original != null && other === original)
+                }
+                "toString" -> "TencentLocation{provider='gps',latitude=${tLat},longitude=${tLng},altitude=${fp.altitude},accuracy=5.0,time=${System.currentTimeMillis()},coordType=${coordType}}"
                 else -> {
                     if (original == null) {
                         defaultFor(method.returnType)

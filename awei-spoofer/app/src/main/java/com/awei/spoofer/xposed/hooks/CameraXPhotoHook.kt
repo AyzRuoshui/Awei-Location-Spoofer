@@ -104,9 +104,13 @@ object CameraXPhotoHook {
         return Proxy.newProxyInstance(loader, arrayOf(iface)) { _, method, args ->
             when (method.name) {
                 "onImageSaved" -> {
+                    // 1.1.88 修复 fail-open：旧实现 `if (jpeg != null)` 才覆写，抽帧失败时
+                    // 直接转发原回调 → 真实照片留在保存目标（File / MediaStore）里被 App 读取。
+                    // 现无论抽帧成败都必须覆写：失败用纯黑 JPEG 兜底，绝不让真图落地。
                     try {
                         val jpeg = StreamManager.captureJpeg(1280, 720, 0)
-                        if (jpeg != null) {
+                            ?: com.awei.spoofer.camera.YuvUtil.blankJpeg()
+                        if (jpeg.isNotEmpty()) {
                             if (file != null) {
                                 file.parentFile?.mkdirs()
                                 FileOutputStream(file).use { it.write(jpeg) }

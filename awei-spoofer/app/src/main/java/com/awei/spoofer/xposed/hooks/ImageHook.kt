@@ -4,6 +4,7 @@ import android.graphics.ImageFormat
 import android.media.Image
 import android.media.ImageReader
 import com.awei.spoofer.camera.StreamManager
+import com.awei.spoofer.camera.YuvUtil
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
@@ -47,10 +48,19 @@ object ImageHook {
     @Volatile
     private var cachedAt = 0L
 
+    /**
+     * 预热 JPEG 缓存。
+     *
+     * 1.1.88 修复 fail-open：旧实现 `cachedJpeg = captureJpeg(...) ?: cachedJpeg`，
+     * 抽帧失败时保留旧帧；若从未成功过则缓存恒为 null，planSwap 里的
+     * `cachedJpeg ?: return` 直接放行 → **真实相机画面原样交给目标 App**
+     * （JPEG 拍照、CameraX ImageProxy 直读像素两路一起失守）。
+     * 现改为失败时兜底纯黑 JPEG（与 Camera1Hook 同一来源 YuvUtil.blankJpeg）。
+     */
     private fun ensureJpeg() {
         val now = System.currentTimeMillis()
         if (now - cachedAt < 400 && cachedJpeg != null) return
-        cachedJpeg = StreamManager.captureJpeg(1280, 720, 0) ?: cachedJpeg
+        cachedJpeg = StreamManager.captureJpeg(1280, 720, 0) ?: cachedJpeg ?: YuvUtil.blankJpeg()
         cachedAt = now
     }
 

@@ -20,7 +20,108 @@ object CnSdkHook {
 
     fun hook(classLoader: ClassLoader) {
         hookBaidu(classLoader)
+        hookAMap(classLoader)
     }
+
+    // ---------- 高德 AMap ----------
+
+    private fun hookAMap(cl: ClassLoader) {
+        val reportClass = try {
+            cl.loadClass("com.amap.api.location.AMapLocationQualityReport")
+        } catch (t: Throwable) {
+            return // 无高德 SDK
+        }
+
+        // 1. 高危模拟软件检测强制返回 false
+        try {
+            XposedHelpers.findAndHookMethod(reportClass, "isInstalledHighDangerMockApp", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    param.result = false
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        // 2. Wi-Fi 可用能力强制返回 true（消除室内/网络定位告警与惩罚）
+        try {
+            XposedHelpers.findAndHookMethod(reportClass, "isWifiAble", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    param.result = true
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        // 3. 写入侧（Setter）防御拦截
+        try {
+            XposedBridge.hookAllMethods(reportClass, "setInstallHighDangerMockApp", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args?.isNotEmpty() == true) {
+                        param.args[0] = false
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        try {
+            XposedBridge.hookAllMethods(reportClass, "setWifiAble", object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    if (param.args?.isNotEmpty() == true) {
+                        param.args[0] = true
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        // 4. GPS 状态与卫星质量自洽（当伪装激活时报告优质 GPS）
+        try {
+            XposedHelpers.findAndHookMethod(reportClass, "isGpsStatusValid", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (HookState.deliverable()) {
+                        param.result = true
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        for (name in arrayOf("getGPSStatus", "getGPSAccuracyStatus")) {
+            try {
+                XposedBridge.hookAllMethods(reportClass, name, object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (HookState.deliverable()) {
+                            param.result = 0 // GPS_STATUS_OK
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+            }
+        }
+
+        // 5. AMapLocation 显式防御（覆盖子类可能重写的 isMock，稳定返回 10 颗星防 0 星作弊拦截）
+        try {
+            val locClass = cl.loadClass("com.amap.api.location.AMapLocation")
+            XposedBridge.hookAllMethods(locClass, "isMock", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    param.result = false
+                }
+            })
+            XposedBridge.hookAllMethods(locClass, "getSatellites", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    if (HookState.deliverable()) {
+                        param.result = 10
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
+        XposedBridge.log("awei: AMapHook installed (QualityReport + AMapLocation)")
+    }
+
+    // ---------- 百度 Baidu ----------
 
     private fun hookBaidu(cl: ClassLoader) {
         val bdClass = try {
@@ -70,6 +171,20 @@ object CnSdkHook {
         }
         hookGet("getAltitude") { _, fp -> fp.altitude }
         hookGet("getLocType") { _, _ -> 61 } // GPS 类型
+
+        // getCoorType 空值回退兜底
+        try {
+            XposedHelpers.findAndHookMethod(bdClass, "getCoorType", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    val current = param.result as? String
+                    if (current.isNullOrBlank()) {
+                        param.result = requestedCoorType
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+        }
+
         XposedBridge.log("awei: BaiduHook installed (coorType default=$requestedCoorType)")
     }
 
@@ -82,8 +197,25 @@ object CnSdkHook {
         }?.trim()?.lowercase(java.util.Locale.ROOT) ?: requestedCoorType
         return when (ct) {
             "wgs84" -> Pair(fp.lat, fp.lng)
-            // bd09mc 是 BD-09 的墨卡托投影，lat/lng 仍按 BD-09 经纬度给（罕见请求，尽力而为）
-            "bd09ll", "bd09", "bd09mc" -> {
+            "bd09mc" -> {
+                val (gLat, gLng) = try {
+                    com.awei.spoofer.track.CoordUtil.wgsToGcj(fp.lat, fp.lng)
+                } catch (t: Throwable) {
+                    Pair(fp.lat, fp.lng)
+                }
+                val (bLat, bLng) = try {
+                    com.awei.spoofer.track.CoordUtil.gcjToBd09(gLat, gLng)
+                } catch (t: Throwable) {
+                    Pair(gLat, gLng)
+                }
+                try {
+                    // 返回 Pair(mcY, mcX)：first 为纵坐标 Y（meters），second 为横坐标 X（meters）
+                    com.awei.spoofer.track.CoordUtil.bd09ToBd09mc(bLat, bLng)
+                } catch (t: Throwable) {
+                    Pair(bLat, bLng)
+                }
+            }
+            "bd09ll", "bd09" -> {
                 val (gLat, gLng) = try {
                     com.awei.spoofer.track.CoordUtil.wgsToGcj(fp.lat, fp.lng)
                 } catch (t: Throwable) {

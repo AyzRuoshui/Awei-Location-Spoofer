@@ -83,18 +83,37 @@ object PackageHideHook {
     private fun targets(impl: Class<*>?): List<Class<*>> =
         listOfNotNull(PackageManager::class.java, impl)
 
-    // ---------- 1. getApplicationInfo：擦 xposed_* metaData ----------
+    // ---------- 1. getApplicationInfo：一致抛 NameNotFoundException ----------
+    /**
+     * 1.1.88 修复存在性隐藏自相矛盾。
+     *
+     * 旧实现只擦 `xposed_*` meta-data，**照常返回 ApplicationInfo**。而同一模块的
+     * [DetectionHook.hookPackageManager] 对 `getPackageInfo(自身包名)` 直接抛
+     * `NameNotFoundException`。两者对"本包是否存在"给出相反答案：
+     * `getPackageInfo` 抛不存在、`getApplicationInfo` 却返回有效信息。
+     * 这是**一次调用即可确证**的检测向量——检测方两个接口都试一遍，结果不一致
+     * 就直接判定"该包在做隐藏"。现改为与 getPackageInfo 语义一致。
+     *
+     * afterHookedMethod 里的 meta-data 擦除保留：若某 OEM 实现的此方法不走
+     * before hook（或异常被框架吞掉），仍有一层防御。
+     */
     private fun hookGetApplicationInfo(impl: Class<*>?) {
         for (target in targets(impl)) {
             for (name in arrayOf("getApplicationInfo", "getApplicationInfoAsUser")) {
                 try {
                     XposedBridge.hookAllMethods(target, name, object : XC_MethodHook() {
+                        override fun beforeHookedMethod(param: MethodHookParam) {
+                            val pkg = param.args.firstOrNull() as? String ?: return
+                            if (pkg != SELF_PKG) return
+                            // 与 DetectionHook.getPackageInfo 保持同一语义
+                            param.throwable = PackageManager.NameNotFoundException(SELF_PKG)
+                        }
+
                         override fun afterHookedMethod(param: MethodHookParam) {
+                            // 兜底：若 before 的 throwable 未生效（OEM 差异），仍擦 meta-data
                             val pkg = param.args.firstOrNull() as? String ?: return
                             if (pkg != SELF_PKG) return
                             val ai = param.result as? ApplicationInfo ?: return
-                            // 擦 LSPosed 模块标识 meta-data（"扫 Xposed 模块"标准手法）
-                            // 不动其他 metaData 字段（App 自身业务 key 不在 xposed_* 命名空间）
                             ai.metaData?.let { md ->
                                 for (k in XPOSED_META_KEYS) md.remove(k)
                             }
@@ -106,7 +125,6 @@ object PackageHideHook {
             }
         }
     }
-
     // ---------- 2. queryIntentActivities：过滤自身条目 ----------
     // MainActivity exported=true + MAIN/LAUNCHER：检测方 Intent.makeMainActivity 反查即穿透。
     // 返回的 ResolveInfo.activityInfo.sourceDir 含 base.apk 路径，过滤掉即不泄露

@@ -28,6 +28,11 @@ object Camera2Hook {
     private val readerSurfaces: MutableMap<Surface, Boolean> =
         Collections.synchronizedMap(WeakHashMap())
 
+    // 1.1.88：**JPEG** 类型的 reader 面（读取端由 ImageHook 换 buffer，可安全直连真实相机），
+    // 与 YUV/PRIVATE 分析流区分开——后者读取端不换 buffer，直连就等于把真实画面交给 App。
+    private val jpegReaderSurfaces: MutableMap<Surface, Boolean> =
+        Collections.synchronizedMap(WeakHashMap())
+
     // 我们自建的 drain reader 输出面（真实相机渲入、帧丢弃）。
     // ImageHook 据此跳过抽帧（drain 每帧都 acquire，若触发 JPEG 抽帧会拖垮中转线程）
     private val drainSurfaces: MutableMap<Surface, Boolean> =
@@ -37,6 +42,10 @@ object Camera2Hook {
     // 与 drain 同理，ImageHook 的 ensureJpeg 对它们是纯浪费（每帧一次 10-30ms
     // JPEG 压缩白做，还占 frameLock 挤掉绘制帧）。建成后由持有方登记进来
     private val internalSurfaces: MutableMap<Surface, Boolean> =
+        Collections.synchronizedMap(WeakHashMap())
+
+    // 原预览 Surface 到中转虚拟 Surface 映射（弱引用），供 CaptureRequest.Builder 对称替换
+    private val surfaceProxyMap: MutableMap<Surface, Surface> =
         Collections.synchronizedMap(WeakHashMap())
 
     fun isDrainSurface(s: Surface): Boolean = try {
@@ -61,12 +70,15 @@ object Camera2Hook {
 
     // 建会话家族统一处理（抽象类声明与运行时 impl 类共用同一 hook 实例；
     // 重复触发无害——输出面替换是幂等的：drain/reader 面第二次进来原样保留）
+    // 1.1.88：补 createExtensionSession（API 31+ 扩展会话，走同一 Surface 家族，
+    // 漏掉时相机可绕过替换直连真实输出面）
     private val sessionNames = arrayOf(
         "createCaptureSession",
         "createCaptureSessionByOutputConfigurations",
         "createConstrainedHighSpeedCaptureSession",
         "createReprocessableCaptureSession",
-        "createReprocessableCaptureSessionByConfigurations"
+        "createReprocessableCaptureSessionByConfigurations",
+        "createExtensionSession"
     )
 
     private val sessionHook = object : XC_MethodHook() {
@@ -85,6 +97,7 @@ object Camera2Hook {
     private val deviceCloseHook = object : XC_MethodHook() {
         override fun beforeHookedMethod(param: MethodHookParam) {
             StreamManager.stopAll()
+            surfaceProxyMap.clear()
         }
     }
 
@@ -94,11 +107,29 @@ object Camera2Hook {
     fun hook() {
         hookNewReader()
         hookCreateCaptureSession()
+        hookCaptureRequest()
         hookClose()
         hookDeviceImplByName()
         hookSessionImplByName()
         hookOpenCamera()
         XposedBridge.log("awei: Camera2Hook v2 installed")
+    }
+
+    private fun hookCaptureRequest() {
+        val crb = android.hardware.camera2.CaptureRequest.Builder::class.java
+        for (name in arrayOf("addTarget", "removeTarget")) {
+            try {
+                XposedBridge.hookAllMethods(crb, name, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val s = param.args.firstOrNull() as? Surface ?: return
+                        surfaceProxyMap[s]?.let { proxy ->
+                            param.args[0] = proxy
+                        }
+                    }
+                })
+            } catch (t: Throwable) {
+            }
+        }
     }
 
     private fun hookCreateCaptureSession() {
@@ -221,11 +252,30 @@ object Camera2Hook {
     }
 
     private fun hookNewReader() {
+        // 1.1.88：必须按 ImageReader 的**格式**分类。ImageHook 只在 `image.format == JPEG`
+        // 时换 plane 缓冲；YUV_420_888 / PRIVATE 的分析流读取端完全不换内容。
+        //
+        // 旧实现把所有 reader 面一律保留原样交给真实相机，于是
+        //   CameraX ImageAnalysis(Analyzer) / 任何 YUV ImageReader
+        // 拿到的是**真实世界画面**——这正是"摄像头伪装"最容易被识破的路径
+        // （很多 App 用分析流做活体检测 / 场景判断，根本不读 JPEG）。
+        //
+        // 现只让 JPEG reader 直连（ImageHook 会换）；YUV/PRIVATE reader 与普通
+        // 预览面走同一条替换路径（中转/黑屏 drain），真实画面不进入 App 可读面。
         XposedBridge.hookAllMethods(ImageReader::class.java, "newInstance", object : XC_MethodHook() {
             override fun afterHookedMethod(param: MethodHookParam) {
                 val reader = param.result as? ImageReader ?: return
                 try {
-                    readerSurfaces[reader.surface] = true
+                    val s = reader.surface
+                    // 注意：ImageReader 没有 getFormat()，公开 API 是 getImageFormat()
+                    // （getFormat() 是内部 @hide 方法，编译期会报 Unresolved reference）
+                    val fmt = try {
+                        reader.imageFormat
+                    } catch (t: Throwable) {
+                        -1
+                    }
+                    readerSurfaces[s] = true
+                    if (fmt == android.graphics.ImageFormat.JPEG) jpegReaderSurfaces[s] = true
                 } catch (t: Throwable) {
                 }
             }
@@ -285,19 +335,27 @@ object Camera2Hook {
     private fun replaceOutputConfig(oc: android.hardware.camera2.params.OutputConfiguration): android.hardware.camera2.params.OutputConfiguration {
         return try {
             val s = oc.surface
-            if (s == null || readerSurfaces.containsKey(s) || drainSurfaces.containsKey(s)) {
-                // reader 面由 ImageHook 接管；drain 面是我们自己换上去的（重复处理防御）——原样保留
+            if (s == null || jpegReaderSurfaces.containsKey(s) || drainSurfaces.containsKey(s)) {
+                // JPEG reader 面由 ImageHook 换 buffer（安全）；drain 面是我们自己换上去的（重复处理防御）
                 oc
+            } else if (readerSurfaces.containsKey(s)) {
+                // 1.1.88：非 JPEG 的 reader 面（YUV_420_888 / PRIVATE 分析流）。读取端不会
+                // 换内容，直连真实相机等于把真实画面交给 App（CameraX ImageAnalysis 正是
+                // 这条路）。改为黑屏 drain：App 仍能正常 acquire 到帧（尺寸/格式不变），
+                // 但内容是相机渲入后被我们丢弃、由自己填充的占位帧。
+                replaceNonJpegReader(s, oc)
             } else {
                 val relay = StreamManager.startRelay(s)
                 if (relay != null && relay !== s) {
                     drainSurfaces[relay] = true
+                    surfaceProxyMap[s] = relay
                     android.hardware.camera2.params.OutputConfiguration(relay)
                 } else if (StreamManager.cameraActive) {
                     // startRelay 失败但伪装已开启：自建黑屏 drain 防真实画面泄露
                     val black = StreamManager.createBlackDrain(s)
                     if (black != null) {
                         drainSurfaces[black] = true
+                        surfaceProxyMap[s] = black
                         android.hardware.camera2.params.OutputConfiguration(black)
                     } else {
                         oc
@@ -311,13 +369,43 @@ object Camera2Hook {
         }
     }
 
+    /**
+     * 1.1.88：非 JPEG 的 ImageReader 面（YUV 分析流）替换为同规格黑屏 drain。
+     *
+     * 尺寸/格式必须与原 reader 匹配（drain 内部按目标 Surface 实测尺寸建），否则真实
+     * 相机会因输出规格不符拒绝配置会话（App 侧直接报 configureStreams 失败）。
+     */
+    private fun replaceNonJpegReader(
+        s: Surface,
+        oc: android.hardware.camera2.params.OutputConfiguration
+    ): android.hardware.camera2.params.OutputConfiguration {
+        if (!StreamManager.cameraActive) return oc
+        val black = StreamManager.createBlackDrain(s) ?: return oc
+        drainSurfaces[black] = true
+        surfaceProxyMap[s] = black
+        return android.hardware.camera2.params.OutputConfiguration(black)
+    }
+
     private fun replaceSurface(s: Surface): Surface {
-        if (readerSurfaces.containsKey(s) || drainSurfaces.containsKey(s)) {
+        if (jpegReaderSurfaces.containsKey(s) || drainSurfaces.containsKey(s)) {
+            return s
+        }
+        if (readerSurfaces.containsKey(s)) {
+            // 1.1.88：非 JPEG reader 面 → 黑屏 drain（同 replaceOutputConfig 的处理）
+            if (StreamManager.cameraActive) {
+                val black = StreamManager.createBlackDrain(s)
+                if (black != null) {
+                    drainSurfaces[black] = true
+                    surfaceProxyMap[s] = black
+                    return black
+                }
+            }
             return s
         }
         val relay = StreamManager.startRelay(s)
         if (relay != null) {
             drainSurfaces[relay] = true
+            surfaceProxyMap[s] = relay
             return relay
         }
         // startRelay 失败但伪装已开启：自建黑屏 drain 防真实画面泄露（视频/照片源未就绪或尺寸异常时）
@@ -325,6 +413,7 @@ object Camera2Hook {
             val black = StreamManager.createBlackDrain(s)
             if (black != null) {
                 drainSurfaces[black] = true
+                surfaceProxyMap[s] = black
                 return black
             }
         }

@@ -194,7 +194,7 @@ object DetectionHideHook {
 
     private fun hookAppOpsUnsafe() {
         val cls = AppOpsManager::class.java
-        for (name in arrayOf("unsafeCheckOp", "unsafeCheckOpNoThrow")) {
+        for (name in arrayOf("unsafeCheckOp", "unsafeCheckOpNoThrow", "unsafeCheckOpRaw", "unsafeCheckOpRawNoThrow")) {
             try {
                 XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {

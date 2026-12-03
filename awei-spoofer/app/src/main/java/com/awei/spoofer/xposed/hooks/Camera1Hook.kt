@@ -4,6 +4,7 @@ import android.hardware.Camera
 import android.view.Surface
 import android.view.SurfaceHolder
 import com.awei.spoofer.camera.StreamManager
+import com.awei.spoofer.camera.YuvUtil
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import java.lang.reflect.Proxy
@@ -134,18 +135,17 @@ object Camera1Hook {
                 StreamManager.startStream(surface)
             }
         })
-        // 记录 app 设置的预览/拍照尺寸（按 Camera 实例区分）
-        XposedBridge.hookAllMethods(Camera::class.java, "setPreviewSize", object : XC_MethodHook() {
+        // 记录 app 设置的预览/拍照尺寸（从 Camera.setParameters 提取真实尺寸）
+        XposedBridge.hookAllMethods(Camera::class.java, "setParameters", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
-                (param.thisObject as? Camera)?.let {
-                    previewSizes[it] = intArrayOf(param.args[0] as Int, param.args[1] as Int)
-                }
-            }
-        })
-        XposedBridge.hookAllMethods(Camera::class.java, "setPictureSize", object : XC_MethodHook() {
-            override fun beforeHookedMethod(param: MethodHookParam) {
-                (param.thisObject as? Camera)?.let {
-                    pictureSizes[it] = intArrayOf(param.args[0] as Int, param.args[1] as Int)
+                val camera = param.thisObject as? Camera ?: return
+                val p = param.args.firstOrNull() as? Camera.Parameters ?: return
+                try {
+                    val prev = p.previewSize
+                    if (prev != null) previewSizes[camera] = intArrayOf(prev.width, prev.height)
+                    val pic = p.pictureSize
+                    if (pic != null) pictureSizes[camera] = intArrayOf(pic.width, pic.height)
+                } catch (t: Throwable) {
                 }
             }
         })
@@ -174,6 +174,10 @@ object Camera1Hook {
 
     private fun wrapPreviewCallback(original: Camera.PreviewCallback): Camera.PreviewCallback {
         return Camera.PreviewCallback { data, camera ->
+            if (data == null) {
+                original.onPreviewFrame(null, camera)
+                return@PreviewCallback
+            }
             var replaced = false
             try {
                 if (StreamManager.cameraActive) {
@@ -231,24 +235,11 @@ object Camera1Hook {
                 }
                 // 回调必须必达：ShutterCallback 已响，若 here 丢弃回调，目标 App 拍照流程会永久挂起。
                 // 抽帧失败给一张纯黑 JPEG 兜底（既不泄露真实画面，也不让 App 卡死）
-                original.onPictureTaken(jpeg ?: blankJpeg(), args?.getOrNull(1) as? Camera)
+                original.onPictureTaken(jpeg ?: YuvUtil.blankJpeg(), args?.getOrNull(1) as? Camera)
             } else {
                 method.invoke(original, *(args ?: emptyArray()))
             }
         } as Camera.PictureCallback
-    }
-
-    private fun blankJpeg(): ByteArray {
-        return try {
-            val bmp = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
-            bmp.eraseColor(0xFF000000.toInt())
-            val out = java.io.ByteArrayOutputStream()
-            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, out)
-            bmp.recycle()
-            out.toByteArray()
-        } catch (t: Throwable) {
-            byteArrayOf()
-        }
     }
 
     private fun hookRelease() {

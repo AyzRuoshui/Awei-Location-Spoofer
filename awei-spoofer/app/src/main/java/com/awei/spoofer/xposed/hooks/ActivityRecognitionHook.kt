@@ -59,15 +59,24 @@ object ActivityRecognitionHook {
         } catch (t: Throwable) {
         }
 
-        // ActivityTransition：部分运动 App 用过渡事件（进入/离开某活动状态）而非快照。
-        // getActivityType() 复用上面的速度映射；getTransitionType() 返 TRANSITION_ENTER(0)
-        // ——伪装的活动"正在持续"比"刚离开"更自洽
-        val atClass = try {
-            classLoader.loadClass("com.google.android.gms.location.ActivityTransition")
-        } catch (t: Throwable) {
-            null
-        }
-        if (atClass != null) {
+        // ActivityTransitionEvent：**真正被投递的事件对象**类型。
+        //
+        // 1.1.88 修复挂错类：旧实现挂 `com.google.android.gms.location.ActivityTransition`
+        // ——那是**注册过滤器**（App 构造它来描述"我要监听哪个活动/哪种转换"），
+        // 它的 getActivityType()/getTransitionType() 只反映 App 自己的请求，跟 GMS
+        // 实际投递结果无关。App 回调里收到的是 `ActivityTransitionEvent`，
+        // 它的 getActivityType()/getTransitionType() 才是真实检测结果。
+        // 挂错类的后果：过渡事件路径完全未覆盖，App 回调拿到真实活动类型
+        //（设备静止 → STILL，而 GPS 在跑 → 直接穿帮）。
+        for (clsName in arrayOf(
+            "com.google.android.gms.location.ActivityTransitionEvent",
+            "com.google.android.gms.location.ActivityTransition", // 兜底：部分旧版 GMS 结构差异
+        )) {
+            val atClass = try {
+                classLoader.loadClass(clsName)
+            } catch (t: Throwable) {
+                null
+            } ?: continue
             try {
                 XposedBridge.hookAllMethods(atClass, "getActivityType", object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {

@@ -306,11 +306,15 @@ object LocationHook {
         })
 
         // getCurrentLocation (API 30+)：Consumer<Location> 一次性回调。
-        // 必须在 before 阶段替换 Consumer 为代理：吞掉系统真实回调，
-        // 改发伪造位置。若只在 after 补发，系统真实位置后到会覆盖伪造值（穿帮）。
+        // 必须在 before 阶段替换 Consumer 为空吞，并在 300ms 后自驱发射伪造位置；
+        // 绝不死等真实硬件回调（室内/GPS关闭时底层永不触发 real 回调致使宿主 App 定位回调永久挂起）
         XposedBridge.hookAllMethods(lmClass, "getCurrentLocation", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
+                val fake = fakeOrNull() ?: return
                 val prov = param.args.filterIsInstance<String>().firstOrNull() ?: "gps"
+                val exec = param.args.filterIsInstance<java.util.concurrent.Executor>().firstOrNull()
+                val cancel = param.args.filterIsInstance<android.os.CancellationSignal>().firstOrNull()
+                if (cancel != null && cancel.isCanceled) return
                 for (i in param.args.indices) {
                     val a = param.args[i] ?: continue
                     val isConsumer = try {
@@ -320,26 +324,17 @@ object LocationHook {
                     }
                     if (!isConsumer) continue
                     val orig = a as java.util.function.Consumer<Any>
-                    param.args[i] = java.util.function.Consumer<Any> { real ->
+                    param.args[i] = java.util.function.Consumer<Any> { }
+                    handler.postDelayed({
                         try {
-                            if (fakeOrNull() == null) {
-                                // 伪装未开启或配置无效（如路线缺失）：放行系统真实结果，
-                                // 避免回调黑洞（既无真也无假，App 定位转圈）
-                                orig.accept(real)
-                            } else {
-                                // 吞真实位置，稍后发伪造值（模拟定位耗时）
-                                handler.postDelayed({
-                                    try {
-                                        fakeOrNull()?.let {
-                                            orig.accept(buildFakeLocation(it, prov))
-                                        }
-                                    } catch (t: Throwable) {
-                                    }
-                                }, 500)
+                            if (cancel != null && cancel.isCanceled) return@postDelayed
+                            fakeOrNull()?.let { f ->
+                                val loc = buildFakeLocation(f, prov)
+                                if (exec != null) exec.execute { orig.accept(loc) } else orig.accept(loc)
                             }
                         } catch (t: Throwable) {
                         }
-                    }
+                    }, 300)
                 }
             }
         })

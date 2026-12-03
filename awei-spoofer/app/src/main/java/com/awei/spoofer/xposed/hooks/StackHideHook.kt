@@ -85,17 +85,51 @@ object StackHideHook {
         )
     }
 
+    /**
+     * 1.1.88：过滤"挂钩子线程"。
+     *
+     * `Thread.getAllStackTraces()` 返回 Map 的 **key 是 Thread 对象本身**，检测方可以直接
+     * `t.getName()` 读线程名。本模块往宿主进程里派生了多条常驻线程，旧命名 `awei-*`
+     * 一眼就能看出"有外部注入"——堆栈帧过滤得再干净，线程名照样暴露。
+     *
+     * 两道防线：
+     * 1. 源码里已把 Hook 侧线程名改成中性名（`pool-N-thread` / `SensorEventQueue` 等，
+     *    见 XposedInit / HookState / SensorHook / StreamManager / RemoteCamSource）；
+     * 2. 这里再兜一层：任何名字仍带本模块标识的线程，从结果 Map 中剔除
+     *    （线程对象本身也一并消失，检测方连 `getName()` 都拿不到）。
+     */
+    private fun isOwnThread(t: Thread): Boolean {
+        val n = try {
+            t.name ?: return false
+        } catch (e: Throwable) {
+            return false
+        }
+        return n.contains("awei", ignoreCase = true) ||
+            n.contains("spoofer", ignoreCase = true)
+    }
+
     private fun hookThreadGetAllStackTraces() {
         XposedHelpers.findAndHookMethod(
             Thread::class.java, "getAllStackTraces",
             object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val map = param.result as? Map<Thread, Array<StackTraceElement>> ?: return
-                    // 每个 Thread 的堆栈都过滤一遍
-                    val filtered = map.mapValues { (_, frames) -> filterFrames(frames) ?: frames }
+                    // 每个 Thread 的堆栈都过滤一遍，并剔除本模块自己的线程
+                    val filtered = LinkedHashMap<Thread, Array<StackTraceElement>>(map.size)
+                    for ((t, frames) in map) {
+                        if (isOwnThread(t)) continue
+                        filtered[t] = filterFrames(frames) ?: frames
+                    }
                     param.result = filtered
                 }
             }
         )
     }
+
+    /**
+     * 1.1.88：`Thread.getStackTrace()` / `Throwable.getStackTrace()` 只能过滤帧；
+     * 但检测方还能通过 `Thread.enumerate()` 拿到所有 Thread 对象并读名字。
+     * 这条路径没有可过滤的返回值（void + 数组填充），故只能靠源码侧中性命名兜住。
+     * 详见 [isOwnThread] 注释。
+     */
 }

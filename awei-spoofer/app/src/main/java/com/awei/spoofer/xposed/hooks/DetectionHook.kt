@@ -277,7 +277,7 @@ object DetectionHook {
 
     private fun hookAppOps() {
         val cls = AppOpsManager::class.java
-        for (name in arrayOf("checkOpNoThrow", "checkOp", "noteOpNoThrow", "noteOp")) {
+        for (name in arrayOf("checkOpNoThrow", "checkOp", "noteOpNoThrow", "noteOp", "unsafeCheckOpRaw", "unsafeCheckOpRawNoThrow")) {
             try {
                 XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
@@ -306,39 +306,156 @@ object DetectionHook {
         }
     }
 
+    /**
+     * GnssStatus getter 覆写。
+     *
+     * 1.1.88 修复越界崩溃：旧实现全部挂在 **after**，原方法先用真实下标访问
+     * `mSvid[i]` / `mCn0DbHz[i]` 等内部数组。GnssFaker.count() 返 9-11，而真实卫星数
+     * 可能只有 3-5 颗——目标 App 按伪造的 count 循环 `getSvid(i)`，i≥真实数组长度时
+     * 原方法在 afterHook 执行前就抛 ArrayIndexOutOfBoundsException，
+     * **宿主 App 直接崩溃**（比穿帮更严重，且崩溃栈里能直接看到 GnssStatus 调用）。
+     *
+     * 现改为 **before**：带下标的 getter 只要越界就 `setResult` 早退（跳过原方法，
+     * 不触碰真实数组）；`setResult` 需返回类型匹配，故按方法返回类型分派。
+     * 无下标的方法（getSatelliteCount）仍在 before 直接给结果，天然不越界。
+     *
+     * 兜底：即便某些 ROM 的实现结构与预期不同，整体仍包在 try/catch 里且 after 阶段
+     * 不再访问真实数组，最坏情况是返回真值而非崩溃。
+     */
     private fun hookGnssStatus() {
         if (Build.VERSION.SDK_INT < 24) return
         val cls = GnssStatus::class.java
 
-        // 动态伪造（GnssFaker）：按 (会话种子 + 整秒 + 卫星序号) 派生确定性值，
-        // 同秒内多次 getter 一致、跨秒变化、跨会话不同——破除此前"恒 10 颗 /
-        // 确定性公式 / 只 GPS"的跨会话指纹（参考 HookState 固定 seed 漂移序列
-        // 一模一样的同类教训）
-        val hooks = mapOf<String, (Int) -> Any?>(
-            "getSatelliteCount" to { _ -> GnssFaker.count() },
-            "getSvid" to { i -> GnssFaker.svid(i) },
-            "getCn0DbHz" to { i -> GnssFaker.cn0(i) },
-            "getAzimuthDegrees" to { i -> GnssFaker.azimuth(i) },
-            "getElevationDegrees" to { i -> GnssFaker.elevation(i) },
-            "getConstellationType" to { i -> GnssFaker.constellation(i) },
-            "usedInFix" to { i -> GnssFaker.usedInFix(i) },
-            "hasEphemerisData" to { _ -> true },
-            "hasAlmanacData" to { _ -> true },
-            "hasCarrierFrequencyHz" to { _ -> false },
+        // 无下标 getter：直接给结果
+        val noIndexHooks = mapOf<String, () -> Any?>(
+            "getSatelliteCount" to { GnssFaker.count() },
         )
-        for ((name, fn) in hooks) {
+        for ((name, fn) in noIndexHooks) {
             try {
                 XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
                         if (!HookState.deliverable()) return
-                        val idx = param.args.firstOrNull() as? Int ?: 0
-                        param.result = fn(idx)
+                        param.result = fn()
                     }
                 })
             } catch (t: Throwable) {
             }
         }
+
+        // 带下标 getter：(伪造值工厂, 默认返回类型实例)。before 阶段先判越界，
+        // 越界直接给默认值（0/false），合法下标则走 after 覆盖——两条路都不执行原方法
+        // 对真实数组的越界访问。
+        val indexed = listOf<IndexedGnssGetter>(
+            IndexedGnssGetter("getSvid", { i -> GnssFaker.svid(i) }, 0),
+            IndexedGnssGetter("getCn0DbHz", { i -> GnssFaker.cn0(i) }, 0f),
+            IndexedGnssGetter("getAzimuthDegrees", { i -> GnssFaker.azimuth(i) }, 0f),
+            IndexedGnssGetter("getElevationDegrees", { i -> GnssFaker.elevation(i) }, 0f),
+            IndexedGnssGetter("getConstellationType", { i -> GnssFaker.constellation(i) }, 0),
+            IndexedGnssGetter("getCarrierFrequencyHz", { i -> 1.57542e9f }, 0f),
+            IndexedGnssGetter("usedInFix", { i -> GnssFaker.usedInFix(i) }, false),
+            IndexedGnssGetter("hasEphemerisData", { _ -> true }, false),
+            IndexedGnssGetter("hasAlmanacData", { _ -> true }, false),
+            IndexedGnssGetter("hasCarrierFrequencyHz", { _ -> false }, false),
+        )
+        for (g in indexed) {
+            try {
+                XposedBridge.hookAllMethods(cls, g.name, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!HookState.deliverable()) return
+                        // before 阶段 setResult 会让框架**完全跳过原方法**，原实现对
+                        // 真实 mSvid[i]/mCn0DbHz[i] 等数组的访问因此根本不会发生——
+                        // 这正是本修复的关键：越界不再可能崩溃（旧 afterHook 方案里
+                        // 原方法先跑，i≥真实卫星数必抛 ArrayIndexOutOfBoundsException）。
+                        val idx = param.args.firstOrNull() as? Int ?: 0
+                        param.result = if (idx < 0) g.defValue else g.valueFor(idx)
+                    }
+                })
+            } catch (t: Throwable) {
+            }
+        }
+        hookGnssStatusIndexGuard()
         XposedBridge.log("awei: DetectionHook installed")
+    }
+
+    /**
+     * 越界崩溃的**无条件**保护（不看 deliverable）。
+     *
+     * 上一段 hook 只在伪装生效时 setResult；未启用伪装时原方法照跑。但目标 App 可能
+     * 在**别的时机**按自己缓存的旧 count 访问下标（例如伪装刚关闭的瞬间、或它自己
+     * 误用索引），原实现照样越界崩溃。这里给所有带下标 getter 挂一个极轻量的
+     * before 守卫：仅在索引超界时返回默认值，其余一律放行（零语义影响）。
+     *
+     * 判据用真实数组长度（不调 getSatelliteCount，那个方法已被本模块覆写为伪造值，
+     * 反射调用同样命中 hook）。读不到真实结构时返回 Int.MAX_VALUE → 不拦截，
+     * 维持原行为，绝不引入新崩溃。
+     */
+    private fun hookGnssStatusIndexGuard() {
+        if (Build.VERSION.SDK_INT < 24) return
+        val cls = GnssStatus::class.java
+        val defaults = listOf<Pair<String, Any?>>(
+            "getSvid" to 0,
+            "getCn0DbHz" to 0f,
+            "getAzimuthDegrees" to 0f,
+            "getElevationDegrees" to 0f,
+            "getConstellationType" to 0,
+            "getCarrierFrequencyHz" to 0f,
+            "usedInFix" to false,
+            "hasEphemerisData" to false,
+            "hasAlmanacData" to false,
+            "hasCarrierFrequencyHz" to false,
+        )
+        for ((name, def) in defaults) {
+            try {
+                XposedBridge.hookAllMethods(cls, name, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (HookState.deliverable()) return // 已在上一段给出伪造值
+                        val idx = param.args.firstOrNull() as? Int ?: return
+                        val n = realSatelliteCount(param.thisObject)
+                        if (idx < 0 || idx >= n) param.result = def
+                    }
+                })
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    private class IndexedGnssGetter(
+        val name: String,
+        val valueFor: (Int) -> Any?,
+        val defValue: Any?,
+    )
+
+    /**
+     * 读真实卫星数（越界判据）。
+     *
+     * **不能调用 getSatelliteCount()**——那个方法已被本模块 hook 覆写为伪造值，
+     * 反射调用同样会命中 hook，拿回来的是 9-11 而非真实数组长度，越界保护失效。
+     * 改为直接读 GnssStatus 内部卫星数组字段，取最短数组长度（AOSP 里
+     * mSvid/mCn0DbHz/mAzimuthDegrees 等同长；取 min 对 OEM 裁剪更稳）。
+     *
+     * 读不到时返回 Int.MAX_VALUE → 不拦截，维持原行为。
+     */
+    private fun realSatelliteCount(status: Any?): Int {
+        if (status == null) return Int.MAX_VALUE
+        return try {
+            var shortest = Int.MAX_VALUE
+            var cls: Class<*>? = status.javaClass
+            while (cls != null && cls != Any::class.java) {
+                for (f in cls.declaredFields) {
+                    if (!f.type.isArray) continue
+                    try {
+                        f.isAccessible = true
+                        val len = java.lang.reflect.Array.getLength(f.get(status))
+                        if (len in 0 until shortest) shortest = len
+                    } catch (t: Throwable) {
+                    }
+                }
+                cls = cls.superclass
+            }
+            shortest
+        } catch (t: Throwable) {
+            Int.MAX_VALUE
+        }
     }
 
     /**

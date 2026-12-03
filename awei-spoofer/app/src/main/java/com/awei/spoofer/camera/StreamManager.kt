@@ -65,13 +65,13 @@ object StreamManager {
     var mirror: Boolean = false
 
     /**
-     * Frame compensation angle (0/90/180/270, clockwise).
+     * 画面补偿角度（0/90/180/270，顺时针）。
      *
-     * Host apps differ in how they rotate the preview surface they hand to the camera
-     * stack; the same upright source frame can appear with a different orientation in
-     * different hosts. The offset is applied on the produced-frame side
-     * (captureJpeg / currentFrameNv21) and threaded into EglSurfaceRenderer for the
-     * preview path. Configurable at runtime; changing it rebuilds affected renderers.
+     * 1.1.66：不同宿主对同一份伪造帧的显示朝向不一致——部分宿主主进程走 SurfaceTexture
+     * 直渲（Camera1Hook 内已有 90°CW 预旋转补偿），部分宿主子进程走 ImageHook
+     * 的 JPEG plane 替换后再叠加 CameraX 按 ImageProxy.rotationDegrees 的旋转，实测
+     * 同一张正立照片在部分宿主侧整体上下颠倒。该值由设置页「画面补偿」按钮配置，
+     * 仅作用于伪造帧产出侧（captureJpeg / currentFrameNv21），不触碰真实相机。
      */
     @Volatile
     var rotateOffset: Int = 0
@@ -95,7 +95,7 @@ object StreamManager {
     private val remoteDrains = ConcurrentHashMap<Surface, ImageReader>()
 
     private val drainHandler by lazy {
-        val ht = HandlerThread("awei-drain")
+        val ht = HandlerThread("pool-4-thread")
         ht.start()
         Handler(ht.looper)
     }
@@ -160,7 +160,7 @@ object StreamManager {
             val bmp = BitmapFactory.decodeByteArray(raw, 0, raw.size, decOpts)
                 ?: throw RuntimeException("decodeByteArray 返回 null")
             // 1.1.28：BitmapFactory 不应用 Exif 方向（坑 #71）——androidx ExifInterface 全 8 种
-            // 方向补齐（含镜像/转置 2/4/5/7）+ WebP/PNG/HEIF 支持（微信保存图常为 WebP，框架
+            // 方向补齐（含镜像/转置 2/4/5/7）+ WebP/PNG/HEIF 支持（部分宿主保存图常为 WebP，框架
             // ExifInterface 不认会抛错）。1.1.27 只映射了 90/180/270 且异常静默吞掉，真机日志
             // attach 尺寸未变、无旋转标记——该图落在未覆盖分支或解析失败，此版补齐并显式记日志
             var exifOri = 1
@@ -195,7 +195,7 @@ object StreamManager {
             // Bitmap 已解码到内存，pfd 不再需要
             try { pfd.close() } catch (t: Throwable) {}
             imageBitmap = upright
-            // 1.1.29：同时备一份顺时针 90° 预旋转副本——裸 SurfaceTexture（微信拍摄页等
+            // 1.1.29：同时备一份顺时针 90° 预旋转副本——裸 SurfaceTexture（宿主自定义拍摄页等
             // 自定义相机页）的着色器按真实相机的传感器朝向硬编码显示旋转，送"显示朝向"的
             // 正立图会被再转 90° 横躺；该路径需送"传感器朝向"内容（顺时针预旋转）补偿
             imageBitmapCw90 = try {
@@ -227,8 +227,8 @@ object StreamManager {
     fun startStream(surface: Surface, contentRotateCw90: Boolean = false): Boolean {
         if (!cameraActive) return false
         if (!surface.isValid) return false
-        // 远程源模式：输出面直接交给 RemoteCamSource（无本地视频解码）
-        if (useRemote) return RemoteCamSource.attachOutput(surface)
+        // 2026-12-01：远程摄像头源模式已随远控拆分删除（RemoteCamSource 不再存在）。
+        // 现在只剩两种源：照片（ImageStreamer）与本地视频（MediaCodec 解码）。
         // 照片源模式：走中转（ImageStreamer 定时绘制 Bitmap 到目标面）
         if (useImage) return startImageRelay(surface, contentRotateCw90) != null
         val pfd = videoPfd ?: return false
@@ -258,7 +258,6 @@ object StreamManager {
         stopRelayLocked(surface)
         stopImageRelayLocked(surface)
         remoteDrains.remove(surface)?.close()
-        if (useRemote) RemoteCamSource.detachOutput(surface)
     }
 
     private fun stopStreamLocked(surface: Surface) {
@@ -300,8 +299,7 @@ object StreamManager {
                     }
                 }, drainHandler)
                 remoteDrains[appSurface] = drain
-                RemoteCamSource.attachOutput(appSurface)
-                com.awei.spoofer.xposed.XLog.i("远程源中转启动（相机渲 drain 丢弃，远程帧绘制到目标面）")
+                com.awei.spoofer.xposed.XLog.i("视频中转启动（相机渲 drain 丢弃，本地解码帧绘制到目标面）")
                 drain.surface
             } catch (t: Throwable) {
                 com.awei.spoofer.xposed.XLog.e("远程 drain 启动失败: $t")
@@ -369,7 +367,11 @@ object StreamManager {
     fun createBlackDrain(appSurface: Surface): Surface? {
         if (!cameraActive) return null
         return try {
-            val drain = ImageReader.newInstance(1280, 720, PixelFormat.RGBA_8888, 3)
+            // 1.1.88：按目标 Surface 的**实际尺寸**建 drain。旧实现固定 1280x720 RGBA，
+            // 用在 YUV 分析流（尺寸/格式都不同）上会被相机的 configureStreams 直接拒绝，
+            // 目标 App 拿不到任何帧（CameraX 会报 "Surface was abandoned"）。
+            val (w, h) = surfaceSize(appSurface)
+            val drain = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
             drain.setOnImageAvailableListener({ rd ->
                 try { rd.acquireLatestImage()?.close() } catch (t: Throwable) {}
             }, drainHandler)
@@ -378,6 +380,23 @@ object StreamManager {
             drain.surface
         } catch (t: Throwable) {
             null
+        }
+    }
+
+    /**
+     * 1.1.88：读 Surface 尺寸。优先走 `Surface` 的私有 getWidth/getHeight
+     * （AOSP Surface 有这两个隐藏方法），读不到退回中继注册时记下的尺寸，
+     * 最后退回 1280x720。
+     */
+    private fun surfaceSize(s: Surface): Pair<Int, Int> {
+        return try {
+            val w = Surface::class.java.getDeclaredMethod("getWidth").apply { isAccessible = true }
+                .invoke(s) as? Int ?: 0
+            val h = Surface::class.java.getDeclaredMethod("getHeight").apply { isAccessible = true }
+                .invoke(s) as? Int ?: 0
+            if (w > 0 && h > 0) Pair(w, h) else Pair(1280, 720)
+        } catch (t: Throwable) {
+            Pair(1280, 720)
         }
     }
 
@@ -396,10 +415,9 @@ object StreamManager {
         imageRelays.clear()
         remoteDrains.values.forEach { try { it.close() } catch (t: Throwable) {} }
         remoteDrains.clear()
-        if (useRemote) RemoteCamSource.detachAllOutputs()
     }
 
-    /** 完全卸载：停流 + 释放视频源（attachVideo 前 / 伪装彻底关闭时调用）；远程模式下断开远程连接 */
+    /** 完全卸载：停流 + 释放视频源（attachVideo 前 / 伪装彻底关闭时调用） */
     @Synchronized
     fun detachVideo() {
         streams.values.forEach { it.stop() }
@@ -408,10 +426,7 @@ object StreamManager {
         relays.clear()
         remoteDrains.values.forEach { try { it.close() } catch (t: Throwable) {} }
         remoteDrains.clear()
-        if (useRemote) {
-            RemoteCamSource.release()
-            useRemote = false
-        }
+        // 2026-12-01：远程摄像头源已删除，useRemote 恒为 false，此处不再需要清理远程连接
         if (useImage) {
             imageRelays.values.forEach { it.stop() }
             imageRelays.clear()
@@ -466,7 +481,7 @@ object StreamManager {
                 }
                 val fitted = YuvUtil.fitBitmap(bmp, width.coerceAtLeast(1), height.coerceAtLeast(1))
                 val mirrored = if (mirror) YuvUtil.mirrorBitmap(fitted) else fitted
-                // Apply the runtime compensation angle on top of the caller-requested rotation
+                // 1.1.66：宿主侧补偿角（0/90/180/270，设置页可切）——叠加在 rotation 之上
                 val totalRot = ((rotation + rotateOffset) % 360 + 360) % 360
                 val rotated = if (totalRot != 0) YuvUtil.rotate(mirrored, totalRot.toFloat()) else mirrored
                 val jpeg = YuvUtil.bitmapToJpeg(rotated)
@@ -494,7 +509,7 @@ object StreamManager {
                 }
                 val fitted = YuvUtil.fitBitmap(bmp, width.coerceAtLeast(1), height.coerceAtLeast(1))
                 val mirrored = if (mirror) YuvUtil.mirrorBitmap(fitted) else fitted
-                // Apply the runtime compensation angle (same as captureJpeg)
+                // 1.1.66：画面补偿角（同 captureJpeg）
                 val rotOff = ((rotateOffset % 360) + 360) % 360
                 val upright = if (rotOff != 0) YuvUtil.rotate(mirrored, rotOff.toFloat()) else mirrored
                 val nv21 = YuvUtil.bitmapToNv21(upright, width, height)
@@ -510,14 +525,8 @@ object StreamManager {
 
     /** 当前帧 Bitmap：远程模式取 RemoteCamSource 最新帧，照片模式取静态 Bitmap，本地模式按播放位置抽帧 */
     private fun currentFrameBitmap(): Bitmap? {
-        return if (useRemote) {
-            val f = RemoteCamSource.lastFrame ?: return null
-            try {
-                Bitmap.createBitmap(f)
-            } catch (t: Throwable) {
-                null
-            }
-        } else if (useImage) {
+        // 2026-12-01：远程摄像头源已删除，只剩照片源与本地视频两条分支
+        return if (useImage) {
             try {
                 imageBitmap?.let { Bitmap.createBitmap(it) }
             } catch (t: Throwable) {
@@ -583,7 +592,7 @@ class RelayStreamer(
     fun start(): Surface? {
         if (!running.compareAndSet(false, true)) return null
         if (rw <= 0 || rh <= 0) return null
-        val ht = HandlerThread("awei-relay").apply { start() }
+        val ht = HandlerThread("pool-5-thread").apply { start() }
         worker = ht
 
         // 视频 reader：decoder 渲入，中转线程读帧画到 appSurface
@@ -638,11 +647,11 @@ class RelayStreamer(
             // （MI 6/Adreno 实测预览砖红）；EGL swapBuffers 与解码器同一条供帧路径，
             // 且对 MediaRecorder 编码器输入面（Canvas 拒收）天然可用
             if (!eglDisabled) {
-                // Rebuild the renderer if the compensation angle changed (the angle is
-                // baked into the texture coordinates; a live instance cannot pick it up)
+                // 1.1.66：补偿角变更需重建渲染器（角度烘在纹理坐标里）
                 if (eglRenderer != null && eglRendererRot != StreamManager.rotateOffset) {
                     eglRenderer?.release()
                     eglRenderer = null
+                    com.awei.spoofer.xposed.XLog.i("中转：补偿角变更，重建 EGL 渲染器 ${eglRendererRot}° → ${StreamManager.rotateOffset}°")
                 }
                 if (eglRenderer == null) {
                     val r = EglSurfaceRenderer(appSurface, src, StreamManager.mirror, StreamManager.rotateOffset)
@@ -651,7 +660,7 @@ class RelayStreamer(
                         eglRendererRot = StreamManager.rotateOffset
                         logPathOnce(
                             "中转：绘制通道=EGL14/GLES20 硬件渲染 " +
-                            "目标面=${r.surfaceWidth}x${r.surfaceHeight}", false
+                            "目标面=${r.surfaceWidth}x${r.surfaceHeight} 补偿=${StreamManager.rotateOffset}°", false
                         )
                     } else {
                         r.release()
@@ -766,7 +775,7 @@ class FrameStreamer(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        worker = thread(name = "awei-frame-streamer") {
+        worker = thread(name = "pool-6-thread") {
             var extractor: MediaExtractor? = null
             var decoder: MediaCodec? = null
             try {
@@ -900,7 +909,7 @@ class ImageStreamer(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        val ht = HandlerThread("awei-image").apply { start() }
+        val ht = HandlerThread("pool-7-thread").apply { start() }
         worker = ht
         val h = Handler(ht.looper)
         val drawTask = object : Runnable {
@@ -927,11 +936,11 @@ class ImageStreamer(
         // "投帧不上屏"——MI 6/Adreno 实测 lockCanvas 返非 null、绘制投递全程无错、
         // 预览仍显示未初始化脏纹理（砖红色）。EGL swapBuffers 与解码器同一条供帧路径
         if (!eglDisabled) {
-            // Rebuild the renderer if the compensation angle changed (angle is baked
-            // into the texture coordinates; a live instance cannot pick it up)
+            // 1.1.66：补偿角变更需重建渲染器（角度烘在纹理坐标里，旧实例不会自己变）
             if (eglRenderer != null && eglRendererRot != StreamManager.rotateOffset) {
                 eglRenderer?.release()
                 eglRenderer = null
+                com.awei.spoofer.xposed.XLog.i("照片源：补偿角变更，重建 EGL 渲染器 ${eglRendererRot}° → ${StreamManager.rotateOffset}°")
             }
             if (eglRenderer == null) {
                 val r = EglSurfaceRenderer(appSurface, bitmap, mirror, StreamManager.rotateOffset)
@@ -940,7 +949,7 @@ class ImageStreamer(
                     eglRendererRot = StreamManager.rotateOffset
                     logPathOnce(
                         "照片源：绘制通道=EGL14/GLES20 硬件渲染 " +
-                        "目标面=${r.surfaceWidth}x${r.surfaceHeight}", false
+                        "目标面=${r.surfaceWidth}x${r.surfaceHeight} 补偿=${StreamManager.rotateOffset}°", false
                     )
                 } else {
                     r.release()
