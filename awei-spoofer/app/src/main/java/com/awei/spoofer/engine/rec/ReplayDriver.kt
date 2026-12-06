@@ -87,10 +87,10 @@ class ReplayDriver(private val context: Context) {
                 ).coerceAtLeast(0.0)
                 var warped = elapsedMs / 1000.0 * c.replayFactor
                 val dist = r.distanceAt(warped)
-                currentDistM = dist
                 // 冻结条件：目标里程，或线性画线路径走到头（比目标短时以路径终点为准）
                 val linearTotal = routePts?.takeIf { !c.loopRoute }?.last()?.cumDistM
                 val capM = if (linearTotal != null) minOf(c.replayTargetM, linearTotal) else c.replayTargetM
+                currentDistM = minOf(dist, capM)
                 if (dist >= capM) {
                     if (!targetReached) {
                         targetReached = true
